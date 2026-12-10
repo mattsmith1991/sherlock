@@ -2259,6 +2259,33 @@ a.result-row:hover .row-open {
     padding-top: 44px;
   }
 
+  .sites-table {
+    table-layout: fixed;
+  }
+
+  .sites-table th:nth-child(1),
+  .sites-table td:nth-child(1) {
+    width: auto;
+  }
+
+  .sites-table th:nth-child(2),
+  .sites-table td:nth-child(2) {
+    width: 42%;
+  }
+
+  .sites-table th:nth-child(5),
+  .sites-table td:nth-child(5) {
+    width: 42px;
+  }
+
+  .site-cell .site-name,
+  .domain-cell {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .sites-table th:nth-child(3),
   .sites-table td:nth-child(3) {
     display: none;
@@ -2319,6 +2346,15 @@ a.result-row:hover .row-open {
 
   .search-help {
     font-size: 10.5px;
+  }
+
+  .trust-row {
+    gap: 5px 12px;
+  }
+
+  .trust-sep,
+  .footer-sep {
+    display: none;
   }
 
   .options-row {
