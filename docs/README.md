@@ -98,6 +98,26 @@ options:
   --ignore-exclusions   Ignore upstream exclusions (may return more false positives)
 ```
 
+## Web interface
+
+The repository includes a browser interface built on the same detection engine.
+It streams results as they arrive and adds a site picker, NSFW control, proxy and
+timeout options, and JSON, CSV, XLSX and TXT exports.
+
+```bash
+# With Poetry
+poetry install --with web
+poetry run python -m web.app
+
+# Or with pip
+pip install fastapi uvicorn
+python -m web.app
+```
+
+The app listens on `http://0.0.0.0:3000`. Set `PORT` to change the port. The
+bundled `data.json` is used by default; the interface can also fetch the live
+site list.
+
 ## Credits
 
 Thank you to everyone who has contributed to Sherlock! ❤️
