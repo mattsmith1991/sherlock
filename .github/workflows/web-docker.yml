@@ -13,15 +13,6 @@ on:
       - 'pyproject.toml'
       - 'sherlock_project/**'
       - 'web/**'
-  pull_request:
-    paths:
-      - '.github/workflows/web-docker.yml'
-      - 'Dockerfile.web'
-      - 'docker-compose.yml'
-      - 'docs/pyproject/README.md'
-      - 'pyproject.toml'
-      - 'sherlock_project/**'
-      - 'web/**'
   workflow_dispatch:
 
 permissions:
