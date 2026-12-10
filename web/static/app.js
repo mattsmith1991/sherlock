@@ -1143,6 +1143,14 @@
       $("#directory-total").textContent = meta.sites;
       $("#nsfw-count").textContent = meta.nsfw;
       document.title = `Sherlock — ${meta.sites} sites, one username`;
+      const features = meta.features || {};
+      if (features.proxy === false) $("#proxy-field").hidden = true;
+      if (features.liveManifest === false) $("#live-field").hidden = true;
+      if (meta.maxTimeout) {
+        const timeout = $("#timeout");
+        timeout.max = meta.maxTimeout;
+        if (Number(timeout.value) > meta.maxTimeout) timeout.value = meta.maxTimeout;
+      }
       updateScope();
     } catch (error) {
       toast(`Could not load app details: ${error.message}`, "error");

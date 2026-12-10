@@ -101,22 +101,73 @@ options:
 ## Web interface
 
 The repository includes a browser interface built on the same detection engine.
-It streams results as they arrive and adds a site picker, NSFW control, proxy and
-timeout options, and JSON, CSV, XLSX and TXT exports.
+It streams results as they arrive and adds a site picker, NSFW control, timeout
+option, and JSON, CSV, XLSX and TXT exports.
+
+### Run locally
 
 ```bash
 # With Poetry
-poetry install --with web
+poetry install --extras web
 poetry run python -m web.app
 
 # Or with pip
-pip install fastapi uvicorn
+pip install -e ".[web]"
 python -m web.app
 ```
 
-The app listens on `http://0.0.0.0:3000`. Set `PORT` to change the port. The
-bundled `data.json` is used by default; the interface can also fetch the live
-site list.
+Open `http://localhost:3000`. The app uses the bundled site list by default.
+
+### Run with Docker
+
+```bash
+docker compose up --build
+```
+
+Or without Compose:
+
+```bash
+docker build -f Dockerfile.web -t sherlock-web .
+docker run --rm -p 3000:3000 sherlock-web
+```
+
+### Settings
+
+All settings are optional environment variables.
+
+| Variable | Default | Purpose |
+| - | - | - |
+| `HOST` | `0.0.0.0` | Address the server listens on. |
+| `PORT` | `3000` | Port the server listens on. |
+| `SHERLOCK_WEB_ALLOW_PROXY` | `false` | Let clients send searches through their own proxy. Keep this off on a public server. |
+| `SHERLOCK_WEB_ALLOW_LIVE` | `true` | Allow the live site list from data.sherlockproject.xyz. |
+| `SHERLOCK_WEB_MAX_JOBS` | `2` | Searches that run at the same time. |
+| `SHERLOCK_WEB_MAX_PENDING` | `8` | Queued plus running jobs before new searches get a 429 response. |
+| `SHERLOCK_WEB_JOBS_PER_IP` | `3` | Active jobs for one client address. |
+| `SHERLOCK_WEB_RATE_LIMIT` | `20` | New searches for one address in each window. |
+| `SHERLOCK_WEB_RATE_WINDOW` | `600` | Rate limit window in seconds. |
+| `SHERLOCK_WEB_JOB_TTL` | `3600` | Seconds before a finished job is dropped. |
+| `SHERLOCK_WEB_MAX_TIMEOUT` | `300` | Largest timeout a client can set for one site. |
+| `SHERLOCK_WEB_MAX_USERNAMES` | `10` | Usernames in one search, after `{?}` expansion. |
+
+### Publish notes
+
+- Run one process only. Jobs live in memory for one hour by default, so more
+  than one worker or container makes polls hit the wrong process. Restarting
+  clears jobs.
+- Put the app behind HTTPS. Uvicorn trusts `X-Forwarded-For` only from
+  `127.0.0.1` and `::1` by default. If your proxy runs on another address,
+  set uvicorn's `FORWARDED_ALLOW_IPS` environment variable to that address.
+  Do not set it to `*` when clients can reach the app directly.
+- Keep `SHERLOCK_WEB_ALLOW_PROXY` off unless you need it. It lets clients choose
+  where the server sends traffic.
+- With Docker Compose, put settings in a `.env` file next to
+  `docker-compose.yml`, for example `SHERLOCK_WEB_RATE_LIMIT=30`. Set
+  `SHERLOCK_WEB_PORT` to change the published port; the container always
+  listens on 3000.
+- Tune the rate limit and job caps in the table for your traffic. API responses
+  are not cached, and usernames are not written to disk.
+- `/api/health` returns `{"status": "ok", "version": "..."}` for health checks.
 
 ## Credits
 

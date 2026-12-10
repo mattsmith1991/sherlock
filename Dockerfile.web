@@ -1,0 +1,34 @@
+# Web interface image. The command line tool keeps the original Dockerfile.
+#
+# Build:
+#   docker build -f Dockerfile.web -t sherlock-web .
+# Run:
+#   docker run --rm -p 3000:3000 sherlock-web
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOST=0.0.0.0 \
+    PORT=3000
+
+WORKDIR /sherlock
+
+COPY pyproject.toml ./
+COPY docs/pyproject/README.md docs/pyproject/README.md
+COPY sherlock_project ./sherlock_project
+COPY web ./web
+
+RUN pip install --no-cache-dir ".[web]"
+
+RUN useradd --create-home --uid 10001 sherlock
+USER sherlock
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/api/health', timeout=4)"
+
+# Jobs live in memory, so this app must run as one process.
+CMD ["python", "-m", "web.app"]

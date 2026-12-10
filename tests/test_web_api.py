@@ -85,7 +85,16 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def clean_jobs():
+def clean_jobs(monkeypatch):
+    # Keep the shared test client well above the production limits, and turn on
+    # the optional server features so the main tests can use them.
+    monkeypatch.setattr(web_app.settings, "allow_proxy", True)
+    monkeypatch.setattr(web_app.settings, "allow_live_manifest", True)
+    monkeypatch.setattr(web_app.settings, "rate_limit_searches", 1000)
+    monkeypatch.setattr(web_app.settings, "rate_window_seconds", 600)
+    monkeypatch.setattr(web_app.settings, "max_pending_jobs", 100)
+    monkeypatch.setattr(web_app.settings, "max_jobs_per_ip", 100)
+    web_app.reset_rate_limits()
     with web_app.jobs_lock:
         web_app.jobs.clear()
     yield
@@ -144,7 +153,7 @@ def finished_job(client, monkeypatch):
         ({"usernames": []}, "at least one username"),
         ({"usernames": ["   ", ",", ";"]}, "at least one username"),
         (
-            {"usernames": [f"user{index}" for index in range(web_app.MAX_USERNAMES + 1)]},
+            {"usernames": [f"user{index}" for index in range(web_app.settings.max_usernames + 1)]},
             "Too many usernames",
         ),
         (
@@ -219,6 +228,22 @@ def test_timeout_is_clamped_and_proxy_is_kept(client, monkeypatch):
     assert calls[1]["timeout"] == 300.0
 
 
+def test_proxy_option_can_be_disabled(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "allow_proxy", False)
+
+    response = client.post(
+        "/api/search",
+        json={
+            "usernames": ["alice"],
+            "sites": ["GitHub"],
+            "proxy": "socks5://127.0.0.1:9050",
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "turned off" in response.json()["detail"]
+
+
 def test_unknown_job_returns_404(client):
     assert client.get("/api/jobs/nope").status_code == 404
     assert client.post("/api/jobs/nope/cancel").status_code == 404
@@ -228,7 +253,7 @@ def test_unknown_job_returns_404(client):
 def test_manifest_endpoints(client):
     meta = client.get("/api/meta").json()
     assert meta["formats"] == ["json", "csv", "xlsx", "txt"]
-    assert meta["maxUsernames"] == web_app.MAX_USERNAMES
+    assert meta["maxUsernames"] == web_app.settings.max_usernames
 
     sites = client.get("/api/sites?source=local").json()
     assert sites["count"] == len(web_app.load_local_manifest())
@@ -249,6 +274,35 @@ def test_live_manifest_source(client, monkeypatch):
     response = client.get("/api/sites?source=live")
     assert response.status_code == 200
     assert response.json()["source"] == "live"
+
+
+def test_live_manifest_can_be_disabled(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "allow_live_manifest", False)
+
+    response = client.post(
+        "/api/search",
+        json={"usernames": ["alice"], "sites": ["GitHub"], "live_manifest": True},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "turned off" in response.json()["detail"]
+
+
+def test_meta_reports_server_features(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "allow_proxy", False)
+    monkeypatch.setattr(web_app.settings, "allow_live_manifest", False)
+
+    meta = client.get("/api/meta").json()
+
+    assert meta["features"] == {"proxy": False, "liveManifest": False}
+    assert meta["maxUsernames"] == web_app.settings.max_usernames
+    assert meta["maxTimeout"] == web_app.settings.max_timeout
+
+
+def test_api_responses_are_not_cached(client):
+    response = client.get("/api/meta")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +363,75 @@ def test_search_uses_local_manifest_by_default(client, monkeypatch):
     monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
     data = start_search(client)
     assert data["source"] == "local"
+
+
+def test_search_rate_limit_per_address(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "rate_limit_searches", 2)
+    monkeypatch.setattr(web_app.settings, "rate_window_seconds", 60)
+    web_app.reset_rate_limits()
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+
+    start_search(client)
+    start_search(client)
+    response = client.post(
+        "/api/search",
+        json={"usernames": ["alice"], "sites": list(SITES), "timeout": 5},
+    )
+
+    assert response.status_code == 429, response.text
+    assert int(response.headers["retry-after"]) >= 1
+    assert "Too many searches" in response.json()["detail"]
+
+
+def test_forwarded_header_does_not_bypass_rate_limit(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "rate_limit_searches", 1)
+    web_app.reset_rate_limits()
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    body = {"usernames": ["alice"], "sites": ["GitHub"], "timeout": 5}
+
+    first = client.post(
+        "/api/search", json=body, headers={"x-forwarded-for": "203.0.113.7"}
+    )
+    again = client.post(
+        "/api/search", json=body, headers={"x-forwarded-for": "203.0.113.8"}
+    )
+
+    assert first.status_code == 202, first.text
+    assert again.status_code == 429, again.text
+
+
+def test_active_search_limit_per_address(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "max_jobs_per_ip", 1)
+    monkeypatch.setattr(web_app, "run_sherlock", endless_engine)
+
+    first = start_search(client)
+    response = client.post(
+        "/api/search",
+        json={"usernames": ["alice"], "sites": list(SITES), "timeout": 5},
+    )
+
+    assert response.status_code == 429, response.text
+    assert "active searches" in response.json()["detail"]
+
+    client.post(f"/api/jobs/{first['id']}/cancel")
+    wait_for(client, first["id"], states=("cancelled",))
+
+
+def test_server_busy_when_pending_limit_is_reached(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "max_pending_jobs", 1)
+    monkeypatch.setattr(web_app, "run_sherlock", endless_engine)
+
+    first = start_search(client)
+    response = client.post(
+        "/api/search",
+        json={"usernames": ["alice"], "sites": list(SITES), "timeout": 5},
+    )
+
+    assert response.status_code == 429, response.text
+    assert "server is busy" in response.json()["detail"]
+
+    client.post(f"/api/jobs/{first['id']}/cancel")
+    wait_for(client, first["id"], states=("cancelled",))
 
 
 # ---------------------------------------------------------------------------

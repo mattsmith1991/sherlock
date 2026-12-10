@@ -12,6 +12,7 @@ import copy
 import csv
 import io
 import json
+import os
 import re
 import threading
 import time
@@ -24,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -34,8 +35,8 @@ from sherlock_project.notify import QueryNotify
 from sherlock_project.sherlock import (
     check_for_parameter,
     multiple_usernames,
-    sherlock as run_sherlock,
 )
+from sherlock_project.sherlock import sherlock as run_sherlock
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
@@ -43,10 +44,61 @@ LOCAL_MANIFEST = PROJECT_DIR / "sherlock_project" / "resources" / "data.json"
 LIVE_MANIFEST = "https://data.sherlockproject.xyz"
 STATIC_DIR = BASE_DIR / "static"
 
-MAX_USERNAMES = 10
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+@dataclass
+class Settings:
+    """Runtime settings, loaded from environment variables."""
+
+    host: str = "0.0.0.0"
+    port: int = 3000
+    max_concurrent_jobs: int = 2
+    max_pending_jobs: int = 8
+    max_jobs_per_ip: int = 3
+    rate_limit_searches: int = 20
+    rate_window_seconds: int = 600
+    job_ttl_seconds: int = 3600
+    max_timeout: int = 300
+    max_usernames: int = 10
+    allow_proxy: bool = False
+    allow_live_manifest: bool = True
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        return cls(
+            host=os.environ.get("HOST", "0.0.0.0"),
+            port=_env_int("PORT", 3000, 1, 65535),
+            max_concurrent_jobs=_env_int("SHERLOCK_WEB_MAX_JOBS", 2, 1, 16),
+            max_pending_jobs=_env_int("SHERLOCK_WEB_MAX_PENDING", 8, 1, 128),
+            max_jobs_per_ip=_env_int("SHERLOCK_WEB_JOBS_PER_IP", 3, 1, 32),
+            rate_limit_searches=_env_int("SHERLOCK_WEB_RATE_LIMIT", 20, 1, 1000),
+            rate_window_seconds=_env_int("SHERLOCK_WEB_RATE_WINDOW", 600, 10, 86400),
+            job_ttl_seconds=_env_int("SHERLOCK_WEB_JOB_TTL", 3600, 60, 86400),
+            max_timeout=_env_int("SHERLOCK_WEB_MAX_TIMEOUT", 300, 1, 600),
+            max_usernames=_env_int("SHERLOCK_WEB_MAX_USERNAMES", 10, 1, 50),
+            allow_proxy=_env_bool("SHERLOCK_WEB_ALLOW_PROXY", False),
+            allow_live_manifest=_env_bool("SHERLOCK_WEB_ALLOW_LIVE", True),
+        )
+
+
+settings = Settings.from_env()
+
 MAX_USERNAME_LENGTH = 64
-MAX_CONCURRENT_JOBS = 2
-JOB_TTL_SECONDS = 60 * 60
 LIVE_CACHE_SECONDS = 10 * 60
 TERMINAL_STATES = {"done", "cancelled", "error"}
 STATUS_RANK = {"Claimed": 0, "Unknown": 1, "WAF": 2, "Illegal": 3, "Available": 4}
@@ -72,6 +124,11 @@ async def security_headers(request, call_next):
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
         "script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
     )
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -86,7 +143,7 @@ _live_manifest: tuple[float, dict[str, dict[str, Any]]] | None = None
 
 def _clean_manifest(data: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(data, dict):
-        raise ValueError("Site list must be a JSON object.")
+        raise TypeError("Site list must be a JSON object.")
     data.pop("$schema", None)
     return {name: info for name, info in data.items() if isinstance(info, dict)}
 
@@ -147,8 +204,7 @@ def site_summary(name: str, info: dict[str, Any]) -> dict[str, Any]:
         host = urlsplit(main_url).netloc
     except ValueError:
         host = ""
-    if host.startswith("www."):
-        host = host[4:]
+    host = host.removeprefix("www.")
     error_type = info.get("errorType") or "status_code"
     detections = error_type if isinstance(error_type, list) else [error_type]
     return {
@@ -176,7 +232,7 @@ class SearchCancelled(Exception):
 
 
 class JobNotifier(QueryNotify):
-    def __init__(self, job: "Job", username: str):
+    def __init__(self, job: Job, username: str):
         super().__init__()
         self.job = job
         self.username = username
@@ -201,6 +257,7 @@ class Job:
     proxy: str | None
     include_nsfw: bool
     source: str
+    client_ip: str
     state: str = "queued"
     current_username: str | None = None
     error: str | None = None
@@ -306,11 +363,50 @@ class Job:
 
 jobs: dict[str, Job] = {}
 jobs_lock = threading.Lock()
-job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+job_slots = threading.BoundedSemaphore(settings.max_concurrent_jobs)
+
+_rate_events: dict[str, list[float]] = {}
+_rate_lock = threading.Lock()
+
+
+def reset_rate_limits() -> None:
+    """Clear the in-memory search limit counters."""
+    with _rate_lock:
+        _rate_events.clear()
+
+
+def check_search_rate(client_ip: str) -> None:
+    now = time.time()
+    window = max(1, settings.rate_window_seconds)
+    limit = max(1, settings.rate_limit_searches)
+    with _rate_lock:
+        events = [
+            stamp for stamp in _rate_events.get(client_ip, []) if now - stamp < window
+        ]
+        if len(events) >= limit:
+            retry_after = max(1, int(window - (now - events[0])) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many searches from this address. "
+                    f"Try again in {retry_after} seconds."
+                ),
+                headers={"Retry-After": str(retry_after)},
+            )
+        events.append(now)
+        _rate_events[client_ip] = events
+        if len(_rate_events) > 2048:
+            stale = [
+                key
+                for key, stamps in _rate_events.items()
+                if not stamps or now - stamps[-1] >= window
+            ]
+            for key in stale:
+                _rate_events.pop(key, None)
 
 
 def prune_jobs() -> None:
-    cutoff = time.time() - JOB_TTL_SECONDS
+    cutoff = time.time() - settings.job_ttl_seconds
     with jobs_lock:
         stale = [
             job_id
@@ -356,7 +452,8 @@ def run_job(job: Job, site_data: dict[str, dict[str, Any]]) -> None:
             job.finish("done")
     except SearchCancelled:
         job.finish("cancelled")
-    except Exception as exc:  # Keep partial results visible.
+    # Keep partial results visible when the engine fails.
+    except Exception as exc:  # noqa: BLE001
         job.finish("error", f"{type(exc).__name__}: {exc}")
     finally:
         if acquired:
@@ -395,10 +492,13 @@ def normalize_usernames(raw: list[str]) -> list[str]:
 
     if not expanded:
         raise HTTPException(status_code=400, detail="Enter at least one username.")
-    if len(expanded) > MAX_USERNAMES:
+    if len(expanded) > settings.max_usernames:
         raise HTTPException(
             status_code=400,
-            detail=f"Too many usernames. The limit is {MAX_USERNAMES}, after {{?}} expansion.",
+            detail=(
+                "Too many usernames. "
+                f"The limit is {settings.max_usernames}, after {{?}} expansion."
+            ),
         )
     for name in expanded:
         if len(name) > MAX_USERNAME_LENGTH:
@@ -464,9 +564,14 @@ def api_meta():
         "version": __version__,
         "sites": len(manifest),
         "nsfw": nsfw,
-        "maxUsernames": MAX_USERNAMES,
+        "maxUsernames": settings.max_usernames,
+        "maxTimeout": settings.max_timeout,
         "liveManifest": LIVE_MANIFEST,
         "formats": ["json", "csv", "xlsx", "txt"],
+        "features": {
+            "proxy": settings.allow_proxy,
+            "liveManifest": settings.allow_live_manifest,
+        },
     }
 
 
@@ -509,7 +614,21 @@ def api_site(name: str, source: str = Query("local", pattern="^(local|live)$")):
 
 
 @app.post("/api/search", status_code=202)
-def api_search(payload: SearchRequest):
+def api_search(payload: SearchRequest, request: Request):
+    if payload.live_manifest and not settings.allow_live_manifest:
+        raise HTTPException(
+            status_code=400, detail="The live site list is turned off on this server."
+        )
+
+    proxy = validate_proxy(payload.proxy)
+    if proxy and not settings.allow_proxy:
+        raise HTTPException(
+            status_code=400, detail="The proxy option is turned off on this server."
+        )
+
+    client_ip = request.client.host if request.client else "unknown"
+    check_search_rate(client_ip)
+
     source = "live" if payload.live_manifest else "local"
     manifest = get_manifest(source)
     usernames = normalize_usernames(payload.usernames)
@@ -525,8 +644,7 @@ def api_search(payload: SearchRequest):
     if not site_data:
         raise HTTPException(status_code=400, detail="No sites selected for this search.")
 
-    timeout = max(1.0, min(float(payload.timeout), 300.0))
-    proxy = validate_proxy(payload.proxy)
+    timeout = max(1.0, min(float(payload.timeout), float(settings.max_timeout)))
 
     prune_jobs()
     job = Job(
@@ -539,8 +657,28 @@ def api_search(payload: SearchRequest):
         proxy=proxy,
         include_nsfw=payload.include_nsfw,
         source=source,
+        client_ip=client_ip,
     )
     with jobs_lock:
+        active = [
+            other for other in jobs.values() if other.state not in TERMINAL_STATES
+        ]
+        if len(active) >= max(1, settings.max_pending_jobs):
+            raise HTTPException(
+                status_code=429,
+                detail="The server is busy. Wait a moment and try again.",
+                headers={"Retry-After": "30"},
+            )
+        per_ip = sum(1 for other in active if other.client_ip == client_ip)
+        if per_ip >= max(1, settings.max_jobs_per_ip):
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many active searches from this address. "
+                    "Wait for one to finish."
+                ),
+                headers={"Retry-After": "30"},
+            )
         jobs[job.id] = job
 
     thread = threading.Thread(
@@ -735,16 +873,9 @@ def index():
 
 
 def run() -> None:
-    import os
-
     import uvicorn
 
-    uvicorn.run(
-        "web.app:app",
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", "3000")),
-        log_level="info",
-    )
+    uvicorn.run("web.app:app", host=settings.host, port=settings.port)
 
 
 if __name__ == "__main__":

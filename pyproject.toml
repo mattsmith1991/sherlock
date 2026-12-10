@@ -1,6 +1,9 @@
 [build-system]
 requires = [ "poetry-core>=1.2.0" ]
 build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+target-version = "py39"
 # poetry-core 1.8 not available in .fc39. Can upgrade to 1.8.0 at .fc39 EOL
 
 [tool.poetry-version-plugin]
@@ -53,6 +56,11 @@ stem = "^1.8.0"
 pandas = "^2.2.1"
 openpyxl = "^3.0.10"
 tomli = "^2.2.1"
+fastapi = { version = ">=0.115.0", optional = true }
+uvicorn = { version = ">=0.30.0", optional = true }
+
+[tool.poetry.extras]
+web = [ "fastapi", "uvicorn" ]
 
 [tool.poetry.group.dev.dependencies]
 jsonschema = "^4.0.0"
@@ -62,13 +70,6 @@ rstr = "^3.2.2"
 pytest = "^8.4.2"
 pytest-xdist = "^3.8.0"
 
-
-[tool.poetry.group.web]
-optional = true
-
-[tool.poetry.group.web.dependencies]
-fastapi = ">=0.115.0"
-uvicorn = ">=0.30.0"
 
 [tool.poetry.group.ci.dependencies]
 defusedxml = "^0.7.1"
