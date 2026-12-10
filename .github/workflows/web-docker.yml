@@ -1,0 +1,106 @@
+name: Web Docker Test
+
+# Runs on every branch push, so the image can be tested without a pull request
+# or an approval step. workflow_dispatch allows a manual run.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/web-docker.yml'
+      - 'Dockerfile.web'
+      - 'docker-compose.yml'
+      - 'docs/pyproject/README.md'
+      - 'pyproject.toml'
+      - 'sherlock_project/**'
+      - 'web/**'
+  pull_request:
+    paths:
+      - '.github/workflows/web-docker.yml'
+      - 'Dockerfile.web'
+      - 'docker-compose.yml'
+      - 'docs/pyproject/README.md'
+      - 'pyproject.toml'
+      - 'sherlock_project/**'
+      - 'web/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-web-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build web image
+        run: docker build -f Dockerfile.web -t sherlock-web:test .
+      - name: Start container and wait for the app
+        run: |
+          docker run -d --name sherlock-web -p 127.0.0.1:3000:3000 sherlock-web:test
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "The app did not answer /api/health."
+          docker logs sherlock-web
+          exit 1
+      - name: Check /api/health
+        run: |
+          curl -fsS http://127.0.0.1:3000/api/health -o health.json
+          python3 - <<'PY'
+          import json
+          health = json.load(open("health.json"))
+          assert health["status"] == "ok", health
+          assert health["version"], health
+          print("health:", health)
+          PY
+      - name: Wait for the image health check
+        run: |
+          for attempt in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' sherlock-web)
+            if [ "$status" = "healthy" ]; then
+              echo "Container health: $status"
+              exit 0
+            fi
+            sleep 3
+          done
+          docker inspect --format '{{json .State.Health}}' sherlock-web
+          exit 1
+      - name: Run a real search
+        run: |
+          job_id=$(curl -fsS -X POST http://127.0.0.1:3000/api/search \
+            -H 'Content-Type: application/json' \
+            -d '{"usernames":["torvalds"],"sites":["GitHub"],"timeout":20}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          echo "Job: $job_id"
+          state=queued
+          for attempt in $(seq 1 60); do
+            curl -fsS "http://127.0.0.1:3000/api/jobs/$job_id" -o job.json
+            state=$(python3 -c 'import json; print(json.load(open("job.json"))["state"])')
+            if [ "$state" != "queued" ] && [ "$state" != "running" ]; then
+              break
+            fi
+            sleep 2
+          done
+          python3 - <<'PY'
+          import json
+          job = json.load(open("job.json"))
+          assert job["state"] == "done", job
+          rows = [row for row in job["results"] if row["site"] == "GitHub"]
+          assert rows, job["results"]
+          row = rows[0]
+          assert row["username"] == "torvalds", row
+          assert row["status"] == "Claimed", row
+          print("search:", row["username"], "on", row["site"], "->", row["status"], row["urlUser"])
+          PY
+      - name: Stop container
+        if: always()
+        run: |
+          docker logs sherlock-web || true
+          docker rm -f sherlock-web || true
