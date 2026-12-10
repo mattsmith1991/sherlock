@@ -1,0 +1,565 @@
+"""Tests for the Sherlock web API in ``web/app.py``.
+
+The engine is replaced with a fake, so these tests never touch the network.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from web import app as web_app
+
+SITES = ("GitHub", "Reddit")
+
+
+class FakeResult:
+    """Small stand-in for ``sherlock_project.result.QueryResult``."""
+
+    def __init__(self, site_name: str, status: str, url_user: str = "", context: str = ""):
+        self.site_name = site_name
+        self.status = status
+        self.site_url_user = url_user
+        self.context = context
+        self.query_time = 0.25
+
+
+def fake_engine(plan: dict[str, tuple[str, int]] | None = None, delay: float = 0.0):
+    """Build a fake engine that reports a fixed status for each site."""
+
+    plan = plan or {"GitHub": ("Claimed", 200), "Reddit": ("Available", 404)}
+
+    def engine(username, site_data, query_notify, proxy, timeout):
+        results: dict[str, dict[str, object]] = {}
+        for name in site_data:
+            status, http_status = plan.get(name, ("Available", 404))
+            url_user = (
+                f"https://{name.lower()}.example/{username}"
+                if status == "Claimed"
+                else ""
+            )
+            query_notify.update(FakeResult(name, status, url_user=url_user))
+            results[name] = {
+                "status": status,
+                "http_status": http_status,
+                "url_user": url_user,
+                "url_main": f"https://{name.lower()}.example",
+            }
+            if delay:
+                time.sleep(delay)
+        return results
+
+    return engine
+
+
+def endless_engine(username, site_data, query_notify, proxy, timeout):
+    """Report results forever until the job is cancelled."""
+    names = list(site_data)
+    while True:
+        for name in names:
+            url_user = f"https://{name.lower()}.example/{username}"
+            query_notify.update(FakeResult(name, "Claimed", url_user=url_user))
+        time.sleep(0.02)
+
+
+def failing_engine(before_failure: int = 0):
+    """Report some rows, then raise like a broken engine."""
+
+    def engine(username, site_data, query_notify, proxy, timeout):
+        for name in list(site_data)[:before_failure]:
+            url_user = f"https://{name.lower()}.example/{username}"
+            query_notify.update(FakeResult(name, "Claimed", url_user=url_user))
+        raise RuntimeError("engine exploded")
+
+    return engine
+
+
+@pytest.fixture()
+def client():
+    return TestClient(web_app.app)
+
+
+@pytest.fixture(autouse=True)
+def clean_jobs():
+    with web_app.jobs_lock:
+        web_app.jobs.clear()
+    yield
+    with web_app.jobs_lock:
+        active = list(web_app.jobs.values())
+    for job in active:
+        job.cancel_event.set()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with web_app.jobs_lock:
+            if all(job.state in web_app.TERMINAL_STATES for job in web_app.jobs.values()):
+                break
+        time.sleep(0.02)
+    with web_app.jobs_lock:
+        web_app.jobs.clear()
+
+
+def wait_for(client: TestClient, job_id: str, states=("done",), timeout: float = 5.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        response = client.get(f"/api/jobs/{job_id}")
+        assert response.status_code == 200, response.text
+        last = response.json()
+        if last["state"] in states:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_id} did not reach {states}. Last snapshot: {last}")
+
+
+def start_search(client: TestClient, **overrides):
+    payload = {"usernames": ["alice"], "sites": list(SITES), "timeout": 5}
+    payload.update(overrides)
+    response = client.post("/api/search", json=payload)
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+@pytest.fixture()
+def finished_job(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, usernames=["alice"])
+    wait_for(client, data["id"])
+    return data["id"]
+
+
+# ---------------------------------------------------------------------------
+# Request validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides, fragment",
+    [
+        ({}, "at least one username"),
+        ({"usernames": []}, "at least one username"),
+        ({"usernames": ["   ", ",", ";"]}, "at least one username"),
+        (
+            {"usernames": [f"user{index}" for index in range(web_app.MAX_USERNAMES + 1)]},
+            "Too many usernames",
+        ),
+        (
+            {"usernames": ["x" * (web_app.MAX_USERNAME_LENGTH + 1)]},
+            "too long",
+        ),
+        ({"usernames": ["bad\u0000name"]}, "control characters"),
+        ({"usernames": ["alice"], "sites": ["NotARealSite"]}, "Unknown site"),
+        ({"usernames": ["alice"], "proxy": "ftp://proxy.example:8080"}, "Proxy must start"),
+    ],
+)
+def test_search_validation_errors(client, overrides, fragment):
+    response = client.post("/api/search", json=overrides)
+    assert response.status_code == 400, response.text
+    assert fragment in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not json",
+        '{"usernames": "alice"}',
+        '{"usernames": ["alice"], "timeout": "soon"}',
+        '{"usernames": ["alice"], "include_nsfw": "maybe"}',
+    ],
+)
+def test_search_rejects_bad_body(client, body):
+    response = client.post(
+        "/api/search", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 422, response.text
+
+
+def test_username_normalization(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, usernames=["alice, bob; alice"], sites=["GitHub"])
+    assert data["usernames"] == ["alice", "bob"]
+    assert data["total"] == 2
+
+
+def test_wildcard_username_expansion(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, usernames=["test{?}test"], sites=["GitHub"])
+    assert data["usernames"] == ["test_test", "test-test", "test.test"]
+
+
+def test_site_names_are_case_insensitive(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, sites=["github"])
+    assert data["sites"] == 1
+    with web_app.jobs_lock:
+        job = web_app.jobs[data["id"]]
+    assert job.site_names == ["GitHub"]
+
+
+def test_timeout_is_clamped_and_proxy_is_kept(client, monkeypatch):
+    calls: list[dict[str, object]] = []
+
+    def recording_engine(username, site_data, query_notify, proxy, timeout):
+        calls.append({"username": username, "proxy": proxy, "timeout": timeout})
+        return fake_engine()(username, site_data, query_notify, proxy, timeout)
+
+    monkeypatch.setattr(web_app, "run_sherlock", recording_engine)
+
+    low = start_search(client, timeout=-5, proxy="socks5://127.0.0.1:9050")
+    wait_for(client, low["id"])
+    high = start_search(client, timeout=9999)
+    wait_for(client, high["id"])
+
+    assert calls[0]["timeout"] == 1.0
+    assert calls[0]["proxy"] == "socks5://127.0.0.1:9050"
+    assert calls[1]["timeout"] == 300.0
+
+
+def test_unknown_job_returns_404(client):
+    assert client.get("/api/jobs/nope").status_code == 404
+    assert client.post("/api/jobs/nope/cancel").status_code == 404
+    assert client.get("/api/jobs/nope/export/json").status_code == 404
+
+
+def test_manifest_endpoints(client):
+    meta = client.get("/api/meta").json()
+    assert meta["formats"] == ["json", "csv", "xlsx", "txt"]
+    assert meta["maxUsernames"] == web_app.MAX_USERNAMES
+
+    sites = client.get("/api/sites?source=local").json()
+    assert sites["count"] == len(web_app.load_local_manifest())
+    assert sites["source"] == "local"
+
+    site = client.get("/api/site?name=github").json()
+    assert site["name"] == "GitHub"
+    assert site["isNSFW"] is False
+
+    assert client.get("/api/site?name=NotARealSite").status_code == 404
+    assert client.get("/api/sites?source=bogus").status_code == 422
+
+
+def test_live_manifest_source(client, monkeypatch):
+    monkeypatch.setattr(
+        web_app, "load_live_manifest", lambda *args, **kwargs: web_app.load_local_manifest()
+    )
+    response = client.get("/api/sites?source=live")
+    assert response.status_code == 200
+    assert response.json()["source"] == "live"
+
+
+# ---------------------------------------------------------------------------
+# Search job lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_search_job_lifecycle(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+
+    data = start_search(client, usernames=["alice", "bob"])
+    assert data["sites"] == 2
+    assert data["total"] == 4
+    job_id = data["id"]
+
+    done = wait_for(client, job_id)
+    assert done["state"] == "done"
+    assert done["completed"] == 4
+    assert done["cursor"] == 4
+    assert done["total"] == 4
+    assert done["error"] is None
+    assert done["current"] in {"alice", "bob"}
+    assert len(done["results"]) == 4
+    assert done["stats"] == {
+        "claimed": 2,
+        "available": 2,
+        "unknown": 0,
+        "illegal": 0,
+        "waf": 0,
+        "checked": 4,
+    }
+
+    for row in done["results"]:
+        assert row["username"] in {"alice", "bob"}
+        assert row["site"] in SITES
+        assert row["status"] in {"Claimed", "Available"}
+        assert row["httpStatus"] in {200, 404}
+        if row["status"] == "Claimed":
+            assert row["urlUser"].startswith("https://")
+        else:
+            assert row["urlUser"] == ""
+
+    tail = client.get(f"/api/jobs/{job_id}?cursor=4").json()
+    assert tail["results"] == []
+    assert tail["cursor"] == 4
+    assert tail["stats"]["checked"] == 4
+
+    replay = client.get(f"/api/jobs/{job_id}?cursor=0").json()
+    assert len(replay["results"]) == 4
+
+    beyond = client.get(f"/api/jobs/{job_id}?cursor=999").json()
+    assert len(beyond["results"]) == 4
+    negative = client.get(f"/api/jobs/{job_id}?cursor=-5").json()
+    assert len(negative["results"]) == 4
+
+
+def test_search_uses_local_manifest_by_default(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client)
+    assert data["source"] == "local"
+
+
+# ---------------------------------------------------------------------------
+# Cancellation
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_running_search_keeps_partial_results(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", endless_engine)
+
+    data = start_search(client, usernames=["alice"])
+    job_id = data["id"]
+
+    deadline = time.time() + 5
+    partial = None
+    while time.time() < deadline:
+        partial = client.get(f"/api/jobs/{job_id}").json()
+        if partial["completed"] >= 1:
+            break
+        time.sleep(0.02)
+    assert partial is not None and partial["completed"] >= 1
+
+    cancel = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancel.status_code == 200
+    assert cancel.json()["cancelling"] is True
+    assert cancel.json()["id"] == job_id
+
+    cancelled = wait_for(client, job_id, states=("cancelled",))
+    assert cancelled["state"] == "cancelled"
+    assert cancelled["completed"] >= 1
+    assert len(cancelled["results"]) == cancelled["completed"]
+    assert cancelled["stats"]["checked"] == cancelled["completed"]
+
+    again = client.post(f"/api/jobs/{job_id}/cancel")
+    assert again.status_code == 200
+
+
+def test_cancel_finished_job_is_harmless(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client)
+    wait_for(client, data["id"])
+
+    response = client.post(f"/api/jobs/{data['id']}/cancel")
+    assert response.status_code == 200
+    assert client.get(f"/api/jobs/{data['id']}").json()["state"] == "done"
+
+
+# ---------------------------------------------------------------------------
+# Engine errors
+# ---------------------------------------------------------------------------
+
+
+def test_engine_error_without_rows_blocks_export(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", failing_engine())
+    data = start_search(client)
+    job_id = data["id"]
+
+    failed = wait_for(client, job_id, states=("error",))
+    assert failed["state"] == "error"
+    assert failed["results"] == []
+    assert failed["completed"] == 0
+    assert "RuntimeError: engine exploded" in failed["error"]
+
+    for fmt in ("json", "csv", "xlsx", "txt"):
+        response = client.get(f"/api/jobs/{job_id}/export/{fmt}")
+        assert response.status_code == 409, (fmt, response.text)
+        assert "engine exploded" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv", "xlsx", "txt"])
+def test_engine_error_with_rows_still_exports(client, monkeypatch, fmt):
+    monkeypatch.setattr(web_app, "run_sherlock", failing_engine(before_failure=1))
+    data = start_search(client)
+    job_id = data["id"]
+
+    failed = wait_for(client, job_id, states=("error",))
+    assert failed["state"] == "error"
+    assert failed["completed"] == 1
+    assert len(failed["results"]) == 1
+    assert failed["results"][0]["site"] == "GitHub"
+    assert failed["results"][0]["status"] == "Claimed"
+    assert "RuntimeError: engine exploded" in failed["error"]
+
+    response = client.get(f"/api/jobs/{job_id}/export/{fmt}")
+    assert response.status_code == 200, response.text
+    assert "attachment" in response.headers["content-disposition"]
+
+    if fmt == "json":
+        payload = response.json()
+        assert payload["state"] == "error"
+        assert [row["site"] for row in payload["results"]] == ["GitHub"]
+    elif fmt == "csv":
+        rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+        assert [row["name"] for row in rows] == ["GitHub"]
+    elif fmt == "xlsx":
+        sheet = load_workbook(io.BytesIO(response.content))["sherlock"]
+        assert sheet.max_row == 2
+        assert sheet.cell(row=2, column=2).value == "GitHub"
+    else:
+        lines = response.text.strip().splitlines()
+        assert lines[0] == "https://github.example/alice"
+        assert lines[-1] == "Total Websites Username Detected On : 1"
+
+
+# ---------------------------------------------------------------------------
+# Exports
+# ---------------------------------------------------------------------------
+
+
+def test_export_refused_while_running(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", endless_engine)
+    data = start_search(client)
+    job_id = data["id"]
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if client.get(f"/api/jobs/{job_id}").json()["completed"] >= 1:
+            break
+        time.sleep(0.02)
+
+    for fmt in ("json", "csv", "xlsx", "txt"):
+        response = client.get(f"/api/jobs/{job_id}/export/{fmt}")
+        assert response.status_code == 409, (fmt, response.text)
+
+    client.post(f"/api/jobs/{job_id}/cancel")
+    wait_for(client, job_id, states=("cancelled",))
+
+
+def test_export_rejects_unknown_format(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/pdf")
+    assert response.status_code == 404
+
+
+def test_export_json(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/json")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert "attachment" in response.headers["content-disposition"]
+    assert response.headers["content-disposition"].endswith('.json"')
+
+    payload = response.json()
+    assert payload["usernames"] == ["alice"]
+    assert payload["sitesChecked"] == 2
+    assert payload["state"] == "done"
+    assert payload["stats"]["claimed"] == 1
+    assert payload["stats"]["available"] == 1
+    assert len(payload["results"]) == 2
+    by_site = {row["site"]: row for row in payload["results"]}
+    assert by_site["GitHub"]["status"] == "Claimed"
+    assert by_site["GitHub"]["httpStatus"] == 200
+    assert by_site["Reddit"]["status"] == "Available"
+
+
+def test_export_csv(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/csv")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert "attachment" in response.headers["content-disposition"]
+    assert response.content.startswith(b"\xef\xbb\xbf")
+
+    text = response.content.decode("utf-8-sig")
+    rows = list(csv.DictReader(io.StringIO(text)))
+    assert len(rows) == 2
+    assert list(rows[0]) == [
+        "username",
+        "name",
+        "url_main",
+        "url_user",
+        "exists",
+        "http_status",
+        "response_time_s",
+    ]
+    assert {row["name"] for row in rows} == set(SITES)
+    github = next(row for row in rows if row["name"] == "GitHub")
+    assert github["username"] == "alice"
+    assert github["exists"] == "Claimed"
+    assert github["http_status"] == "200"
+    assert github["response_time_s"] == "0.25"
+
+
+def test_export_xlsx(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/xlsx")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert "attachment" in response.headers["content-disposition"]
+
+    workbook = load_workbook(io.BytesIO(response.content))
+    sheet = workbook["sherlock"]
+    assert sheet.max_row == 3
+    header = [cell.value for cell in sheet[1]]
+    assert header == [
+        "username",
+        "name",
+        "url_main",
+        "url_user",
+        "exists",
+        "http_status",
+        "response_time_s",
+    ]
+    names = {sheet.cell(row=index, column=2).value for index in (2, 3)}
+    assert names == set(SITES)
+    github_row = next(
+        index for index in (2, 3) if sheet.cell(row=index, column=2).value == "GitHub"
+    )
+    link_cell = sheet.cell(row=github_row, column=4)
+    assert link_cell.value == "https://github.example/alice"
+    assert link_cell.hyperlink.target == "https://github.example/alice"
+
+
+def test_export_txt(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/txt")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "attachment" in response.headers["content-disposition"]
+
+    lines = response.text.strip().splitlines()
+    assert lines[0] == "https://github.example/alice"
+    assert len(lines) == 2
+    assert lines[-1] == "Total Websites Username Detected On : 1"
+
+
+def test_export_found_only_filter(client, finished_job):
+    payload = client.get(
+        f"/api/jobs/{finished_job}/export/json?found_only=true"
+    ).json()
+    assert [row["site"] for row in payload["results"]] == ["GitHub"]
+
+    text = client.get(f"/api/jobs/{finished_job}/export/csv?found_only=true").content
+    rows = list(csv.DictReader(io.StringIO(text.decode("utf-8-sig"))))
+    assert [row["name"] for row in rows] == ["GitHub"]
+
+
+def test_export_xlsx_found_only(client, finished_job):
+    response = client.get(f"/api/jobs/{finished_job}/export/xlsx?found_only=true")
+    workbook = load_workbook(io.BytesIO(response.content))
+    sheet = workbook["sherlock"]
+    assert sheet.max_row == 2
+    assert sheet.cell(row=2, column=2).value == "GitHub"
+
+
+def test_export_txt_uses_claimed_urls_only(client, finished_job):
+    text = client.get(f"/api/jobs/{finished_job}/export/txt").text
+    assert "reddit.example" not in text
+
+
+def test_exports_sort_claimed_first(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine({"GitHub": ("Available", 404)}))
+    data = start_search(client, sites=["GitHub"])
+    wait_for(client, data["id"])
+    payload = client.get(f"/api/jobs/{data['id']}/export/json").json()
+    assert payload["stats"]["claimed"] == 0
+    assert payload["results"][0]["status"] == "Available"
