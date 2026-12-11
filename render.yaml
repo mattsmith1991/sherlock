@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: sherlock-web
+    runtime: docker
+    plan: free
+    branch: freebuff/f6677e794cab853b5f123628
+    dockerfilePath: ./Dockerfile.web
+    dockerContext: .
+    numInstances: 1
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: SHERLOCK_WEB_ALLOW_PROXY
+        value: "false"
