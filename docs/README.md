@@ -102,7 +102,10 @@ options:
 
 The repository includes a browser interface built on the same detection engine.
 It streams results as they arrive and adds a site picker, NSFW control, timeout
-option, and JSON, CSV, XLSX and TXT exports.
+option, and JSON, CSV, XLSX and TXT exports. An optional lookup shows public
+email addresses from GitHub and GitLab profiles and public GitHub commits.
+Results and exports show whether each address came from a profile or public
+commits. Private and no-reply addresses stay hidden.
 
 ### Run locally
 
@@ -141,6 +144,7 @@ All settings are optional environment variables.
 | `PORT` | `3000` | Port the server listens on. |
 | `SHERLOCK_WEB_ALLOW_PROXY` | `false` | Let clients send searches through their own proxy. Keep this off on a public server. |
 | `SHERLOCK_WEB_ALLOW_LIVE` | `true` | Allow the live site list from data.sherlockproject.xyz. |
+| `SHERLOCK_WEB_ALLOW_EMAIL_LOOKUP` | `true` | Allow the opt-in public email lookup for GitHub and GitLab. |
 | `SHERLOCK_WEB_MAX_JOBS` | `2` | Searches that run at the same time. |
 | `SHERLOCK_WEB_MAX_PENDING` | `8` | Queued plus running jobs before new searches get a 429 response. |
 | `SHERLOCK_WEB_JOBS_PER_IP` | `3` | Active jobs for one client address. |
@@ -149,6 +153,11 @@ All settings are optional environment variables.
 | `SHERLOCK_WEB_JOB_TTL` | `3600` | Seconds before a finished job is dropped. |
 | `SHERLOCK_WEB_MAX_TIMEOUT` | `300` | Largest timeout a client can set for one site. |
 | `SHERLOCK_WEB_MAX_USERNAMES` | `10` | Usernames in one search, after `{?}` expansion. |
+
+The public email lookup works without a token. It caches each username and
+site for five minutes. Set `GITHUB_TOKEN` in the server environment to avoid
+GitHub's low limit on anonymous commit searches. When a search uses a proxy,
+the server does not send `GITHUB_TOKEN`, and it does not cache that lookup.
 
 ### Publish notes
 

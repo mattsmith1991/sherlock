@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import io
+import threading
 import time
 
 import pytest
@@ -27,6 +28,21 @@ class FakeResult:
         self.site_url_user = url_user
         self.context = context
         self.query_time = 0.25
+
+
+class FakeResponse:
+    """Small stand-in for a ``requests`` response."""
+
+    def __init__(self, payload, status_code: int = 200):
+        self.payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self.payload
 
 
 def fake_engine(plan: dict[str, tuple[str, int]] | None = None, delay: float = 0.0):
@@ -95,6 +111,7 @@ def clean_jobs(monkeypatch):
     monkeypatch.setattr(web_app.settings, "max_pending_jobs", 100)
     monkeypatch.setattr(web_app.settings, "max_jobs_per_ip", 100)
     web_app.reset_rate_limits()
+    web_app.reset_email_cache()
     with web_app.jobs_lock:
         web_app.jobs.clear()
     yield
@@ -291,12 +308,248 @@ def test_live_manifest_can_be_disabled(client, monkeypatch):
 def test_meta_reports_server_features(client, monkeypatch):
     monkeypatch.setattr(web_app.settings, "allow_proxy", False)
     monkeypatch.setattr(web_app.settings, "allow_live_manifest", False)
+    monkeypatch.setattr(web_app.settings, "allow_email_lookup", False)
 
     meta = client.get("/api/meta").json()
 
-    assert meta["features"] == {"proxy": False, "liveManifest": False}
+    assert meta["features"] == {
+        "proxy": False,
+        "liveManifest": False,
+        "publicEmails": False,
+    }
     assert meta["maxUsernames"] == web_app.settings.max_usernames
     assert meta["maxTimeout"] == web_app.settings.max_timeout
+
+
+def test_public_email_lookup_reads_only_public_fields(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.startswith("https://api.github.com/users/"):
+            return FakeResponse({"email": "alice@example.com"})
+        return FakeResponse(
+            [{"username": "Alice", "public_email": "alice@work.example"}]
+        )
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    emails = web_app.lookup_public_emails(
+        "alice", ["GitHub", "GitLab", "Reddit"], timeout=5
+    )
+
+    assert emails == {
+        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"},
+        "GitLab": {"email": "alice@work.example", "source": "GitLab profile"},
+    }
+    assert [call[0] for call in calls] == [
+        "https://api.github.com/users/alice",
+        "https://gitlab.com/api/v4/users",
+    ]
+    assert calls[0][1]["headers"]["User-Agent"] == "Sherlock-Web"
+    assert calls[1][1]["params"] == {"username": "alice"}
+
+
+def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.startswith("https://api.github.com/users/"):
+            return FakeResponse({"email": None})
+        return FakeResponse(
+            {
+                "items": [
+                    {"commit": {"author": {"email": "alice@example.com"}}},
+                    {"commit": {"author": {"email": "alice@example.com"}}},
+                    {"commit": {"author": {"email": "old@example.com"}}},
+                    {
+                        "commit": {
+                            "author": {"email": "123+alice@users.noreply.github.com"}
+                        }
+                    },
+                ]
+            }
+        )
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    emails = web_app.lookup_public_emails("alice", ["GitHub"])
+
+    assert emails == {
+        "GitHub": {"email": "alice@example.com", "source": "GitHub commits"}
+    }
+    assert calls[1][0] == "https://api.github.com/search/commits"
+    assert calls[1][1]["params"] == {"q": "author:alice", "per_page": 20}
+
+
+def test_public_email_lookup_ignores_private_addresses(monkeypatch):
+    monkeypatch.setattr(
+        web_app.requests,
+        "get",
+        lambda url, **kwargs: FakeResponse(
+            {"email": None}
+            if url.startswith("https://api.github.com/users/")
+            else {
+                "items": [
+                    {
+                        "commit": {
+                            "author": {"email": "123+alice@users.noreply.github.com"}
+                        }
+                    }
+                ]
+            }
+            if url.startswith("https://api.github.com/")
+            else [{"username": "alice", "public_email": ""}]
+        ),
+    )
+
+    assert web_app.lookup_public_emails("alice", ["GitHub", "GitLab"]) == {}
+
+
+def test_public_email_lookup_caches_empty_results(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if url.startswith("https://api.github.com/users/"):
+            return FakeResponse({"email": None})
+        if url.startswith("https://api.github.com/"):
+            return FakeResponse({"items": []})
+        return FakeResponse([{"username": "alice", "public_email": ""}])
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    first = web_app.lookup_public_emails("alice", ["GitHub", "GitLab"])
+    second = web_app.lookup_public_emails("alice", ["GitHub", "GitLab"])
+
+    assert first == {}
+    assert second == {}
+    assert len(calls) == 3
+
+
+def test_public_email_lookup_caches_missing_profile(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if url.startswith("https://api.github.com/users/"):
+            return FakeResponse({}, status_code=404)
+        return FakeResponse({"items": []})
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
+    assert len(calls) == 2
+
+
+def test_public_email_lookup_does_not_cache_failures(monkeypatch):
+    profile_calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal profile_calls
+        if url.startswith("https://api.github.com/users/"):
+            profile_calls += 1
+            if profile_calls == 1:
+                raise RuntimeError("temporary failure")
+            return FakeResponse({"email": "alice@example.com"})
+        return FakeResponse({"items": []})
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == {
+        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"}
+    }
+    assert profile_calls == 2
+
+
+def test_public_email_lookup_coalesces_concurrent_calls(monkeypatch):
+    calls = 0
+    results = []
+    barrier = threading.Barrier(3)
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return FakeResponse({"email": "alice@example.com"})
+
+    def worker():
+        barrier.wait()
+        results.append(web_app.lookup_public_emails("alice", ["GitHub"]))
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert calls == 1
+    assert results == [
+        {"GitHub": {"email": "alice@example.com", "source": "GitHub profile"}},
+        {"GitHub": {"email": "alice@example.com", "source": "GitHub profile"}},
+    ]
+
+
+def test_public_email_cache_expires(monkeypatch):
+    calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return FakeResponse({"email": "alice@example.com"})
+
+    monkeypatch.setattr(web_app, "EMAIL_CACHE_SECONDS", 0.01)
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    web_app.lookup_public_emails("alice", ["GitHub"])
+    time.sleep(0.05)
+    web_app.lookup_public_emails("alice", ["GitHub"])
+
+    assert calls == 2
+
+
+def test_public_email_lookup_proxy_omits_token_and_cache(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "secret")
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs)
+        return FakeResponse({"email": "alice@example.com"})
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    first = web_app.lookup_public_emails(
+        "alice", ["GitHub"], proxy="socks5://127.0.0.1:1080"
+    )
+    second = web_app.lookup_public_emails(
+        "alice", ["GitHub"], proxy="socks5://127.0.0.1:1080"
+    )
+
+    expected = {
+        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"}
+    }
+    assert first == expected
+    assert second == expected
+    assert len(calls) == 2
+    assert all("Authorization" not in call["headers"] for call in calls)
+
+
+def test_public_email_lookup_can_be_disabled(client, monkeypatch):
+    monkeypatch.setattr(web_app.settings, "allow_email_lookup", False)
+
+    response = client.post(
+        "/api/search",
+        json={"usernames": ["alice"], "sites": ["GitHub"], "find_emails": True},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "email lookup is turned off" in response.json()["detail"]
 
 
 def test_api_responses_are_not_cached(client):
@@ -357,6 +610,106 @@ def test_search_job_lifecycle(client, monkeypatch):
     assert len(beyond["results"]) == 4
     negative = client.get(f"/api/jobs/{job_id}?cursor=-5").json()
     assert len(negative["results"]) == 4
+
+
+def test_search_finds_public_email_when_enabled(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    calls = []
+
+    def fake_lookup(username, sites, timeout, proxy):
+        calls.append((username, list(sites), timeout, proxy))
+        return {
+            "GitHub": {
+                "email": "alice@example.com",
+                "source": "GitHub profile",
+            }
+        }
+
+    monkeypatch.setattr(web_app, "lookup_public_emails", fake_lookup)
+
+    data = start_search(client, usernames=["alice"], find_emails=True)
+    assert data["findEmails"] is True
+    done = wait_for(client, data["id"])
+
+    github = next(row for row in done["results"] if row["site"] == "GitHub")
+    reddit = next(row for row in done["results"] if row["site"] == "Reddit")
+    assert github["email"] == "alice@example.com"
+    assert github["emailSource"] == "GitHub profile"
+    assert reddit["email"] == ""
+    assert reddit["emailSource"] == ""
+    assert done["findEmails"] is True
+    assert done["emailCount"] == 1
+    assert calls == [("alice", list(SITES), 5.0, None)]
+
+    csv_rows = list(
+        csv.DictReader(
+            io.StringIO(
+                client.get(f"/api/jobs/{data['id']}/export/csv")
+                .content.decode("utf-8-sig")
+            )
+        )
+    )
+    github_csv = next(row for row in csv_rows if row["name"] == "GitHub")
+    assert github_csv["public_email"] == "alice@example.com"
+    assert github_csv["public_email_source"] == "GitHub profile"
+
+    payload = client.get(f"/api/jobs/{data['id']}/export/json").json()
+    github_json = next(row for row in payload["results"] if row["site"] == "GitHub")
+    assert github_json["emailSource"] == "GitHub profile"
+
+    workbook = load_workbook(
+        io.BytesIO(client.get(f"/api/jobs/{data['id']}/export/xlsx").content)
+    )
+    sheet = workbook["sherlock"]
+    assert sheet.cell(row=1, column=8).value == "public_email"
+    github_xlsx = next(
+        index
+        for index in range(2, sheet.max_row + 1)
+        if sheet.cell(row=index, column=2).value == "GitHub"
+    )
+    assert sheet.cell(row=github_xlsx, column=8).value == "alice@example.com"
+    assert sheet.cell(row=github_xlsx, column=9).value == "GitHub profile"
+
+    txt_lines = client.get(f"/api/jobs/{data['id']}/export/txt").text.splitlines()
+    assert "Public emails:" in txt_lines
+    assert "alice | GitHub | alice@example.com | GitHub profile" in txt_lines
+    assert txt_lines[-1] == "Total Websites Username Detected On : 1"
+
+
+def test_export_txt_includes_email_for_unclaimed_row(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine({"GitHub": ("Unknown", 500)}))
+    monkeypatch.setattr(
+        web_app,
+        "lookup_public_emails",
+        lambda *args, **kwargs: {
+            "GitHub": {
+                "email": "alice@example.com",
+                "source": "GitHub profile",
+            }
+        },
+    )
+
+    data = start_search(client, sites=["GitHub"], find_emails=True)
+    wait_for(client, data["id"])
+
+    lines = client.get(f"/api/jobs/{data['id']}/export/txt").text.splitlines()
+    assert "alice | GitHub | alice@example.com | GitHub profile" in lines
+    assert lines[-1] == "Total Websites Username Detected On : 0"
+
+
+def test_search_skips_public_email_lookup_by_default(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    calls = []
+    monkeypatch.setattr(
+        web_app,
+        "lookup_public_emails",
+        lambda *args, **kwargs: calls.append(args) or {},
+    )
+
+    data = start_search(client)
+    wait_for(client, data["id"])
+
+    assert calls == []
 
 
 def test_search_uses_local_manifest_by_default(client, monkeypatch):
@@ -603,6 +956,8 @@ def test_export_csv(client, finished_job):
         "exists",
         "http_status",
         "response_time_s",
+        "public_email",
+        "public_email_source",
     ]
     assert {row["name"] for row in rows} == set(SITES)
     github = next(row for row in rows if row["name"] == "GitHub")
@@ -632,6 +987,8 @@ def test_export_xlsx(client, finished_job):
         "exists",
         "http_status",
         "response_time_s",
+        "public_email",
+        "public_email_source",
     ]
     names = {sheet.cell(row=index, column=2).value for index in (2, 3)}
     assert names == set(SITES)

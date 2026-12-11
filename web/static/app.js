@@ -399,6 +399,7 @@
       timeout,
       proxy: $("#proxy").value.trim() || null,
       live_manifest: $("#live-manifest").checked,
+      find_emails: $("#email-toggle").checked,
     };
 
     resetForSearch(raw);
@@ -421,6 +422,8 @@
         completed: 0,
         elapsed: 0,
         siteCount: started.sites,
+        findEmails: started.findEmails,
+        emailCount: 0,
         stats: emptyStats(),
         error: null,
         source: started.source,
@@ -625,6 +628,9 @@
         `${stats.claimed} found`,
         formatDuration(job.elapsed),
       ];
+      if (job.emailCount) {
+        parts.splice(2, 0, `${job.emailCount} public email${job.emailCount === 1 ? "" : "s"}`);
+      }
       if (!active && job.siteCount) {
         parts[0] = `${job.siteCount} site${job.siteCount === 1 ? "" : "s"} · ${job.total} checks`;
       }
@@ -650,6 +656,8 @@
           row.site,
           row.username,
           row.urlUser,
+          row.email,
+          row.emailSource,
           row.context,
         ]
           .filter(Boolean)
@@ -694,6 +702,12 @@
       subline = "Username format is not allowed here";
     }
     main.append(line, el("span", "site-host", subline));
+    if (row.email) {
+      const source = row.emailSource ? ` (${row.emailSource})` : "";
+      const email = el("span", "site-email", `Public email${source}: ${row.email}`);
+      email.title = row.emailSource ? `${row.email} — ${row.emailSource}` : row.email;
+      main.append(email);
+    }
 
     const pill = el("span", `status-pill ${meta.tone}`);
     pill.append(el("span", "pill-dot"), document.createTextNode(meta.label));
@@ -1146,6 +1160,7 @@
       const features = meta.features || {};
       if (features.proxy === false) $("#proxy-field").hidden = true;
       if (features.liveManifest === false) $("#live-field").hidden = true;
+      if (features.publicEmails === false) $("#email-chip").hidden = true;
       if (meta.maxTimeout) {
         const timeout = $("#timeout");
         timeout.max = meta.maxTimeout;

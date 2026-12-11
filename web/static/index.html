@@ -138,6 +138,12 @@
                 <span class="chip-count" id="nsfw-count">19</span>
               </label>
 
+              <label class="chip toggle-chip" id="email-chip" title="Read email addresses that GitHub and GitLab show in public profile and commit data.">
+                <input type="checkbox" id="email-toggle">
+                <span class="switch"></span>
+                <span>Find public emails</span>
+              </label>
+
               <button type="button" class="chip" id="advanced-btn" aria-expanded="false">
                 <svg class="icon icon-sm"><use href="#i-sliders"></use></svg>
                 <span>Options</span>
@@ -235,7 +241,7 @@
                   </button>
                   <button class="menu-item" type="button" data-format="txt" role="menuitem">
                     <span class="menu-format">TXT</span>
-                    <span class="menu-desc">Found profile URLs only</span>
+                    <span class="menu-desc">Found URLs and public emails</span>
                   </button>
                 </div>
               </div>

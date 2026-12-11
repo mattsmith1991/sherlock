@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -77,6 +77,7 @@ class Settings:
     max_usernames: int = 10
     allow_proxy: bool = False
     allow_live_manifest: bool = True
+    allow_email_lookup: bool = True
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -93,6 +94,7 @@ class Settings:
             max_usernames=_env_int("SHERLOCK_WEB_MAX_USERNAMES", 10, 1, 50),
             allow_proxy=_env_bool("SHERLOCK_WEB_ALLOW_PROXY", False),
             allow_live_manifest=_env_bool("SHERLOCK_WEB_ALLOW_LIVE", True),
+            allow_email_lookup=_env_bool("SHERLOCK_WEB_ALLOW_EMAIL_LOOKUP", True),
         )
 
 
@@ -103,6 +105,14 @@ LIVE_CACHE_SECONDS = 10 * 60
 TERMINAL_STATES = {"done", "cancelled", "error"}
 STATUS_RANK = {"Claimed": 0, "Unknown": 1, "WAF": 2, "Illegal": 3, "Available": 4}
 FORMULA_STARTS = ("=", "+", "-", "@")
+EMAIL_LOOKUP_SITES = ("GitHub", "GitLab")
+EMAIL_LOOKUP_TIMEOUT = 8.0
+EMAIL_CACHE_SECONDS = 5 * 60
+EMAIL_LOCK_STRIPES = 32
+EMAIL_SOURCE_GITHUB_PROFILE = "GitHub profile"
+EMAIL_SOURCE_GITHUB_COMMITS = "GitHub commits"
+EMAIL_SOURCE_GITLAB_PROFILE = "GitLab profile"
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 app = FastAPI(
     title="Sherlock Web",
@@ -224,6 +234,228 @@ def describe_sites(manifest: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
+_email_cache: dict[tuple[str, str], tuple[float, str, str]] = {}
+_email_cache_lock = threading.Lock()
+
+
+def reset_email_cache() -> None:
+    """Clear the short public email cache."""
+    with _email_cache_lock:
+        _email_cache.clear()
+
+
+def _cached_public_email(site: str, username: str) -> dict[str, str] | None:
+    key = (site, username.casefold())
+    now = time.time()
+    with _email_cache_lock:
+        cached = _email_cache.get(key)
+        if cached is None:
+            return None
+        expires, email, source = cached
+        if expires <= now:
+            _email_cache.pop(key, None)
+            return None
+    return {"email": email, "source": source}
+
+
+def _store_public_email(site: str, username: str, record: dict[str, str]) -> None:
+    key = (site, username.casefold())
+    now = time.time()
+    with _email_cache_lock:
+        stale = [key for key, item in _email_cache.items() if item[0] <= now]
+        for stale_key in stale:
+            _email_cache.pop(stale_key, None)
+        _email_cache[key] = (
+            now + EMAIL_CACHE_SECONDS,
+            record.get("email", ""),
+            record.get("source", ""),
+        )
+
+
+def _public_email(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if "noreply" in value.casefold():
+        return ""
+    return value if EMAIL_PATTERN.fullmatch(value) else ""
+
+
+_email_locks = tuple(threading.Lock() for _ in range(EMAIL_LOCK_STRIPES))
+
+
+def _email_key_lock(site: str, username: str) -> threading.Lock:
+    key = f"{site}:{username.casefold()}"
+    return _email_locks[hash(key) % len(_email_locks)]
+
+
+def _github_commit_email(
+    username: str,
+    headers: dict[str, str],
+    proxies: dict[str, str] | None,
+    timeout: float,
+) -> tuple[str, bool]:
+    """Return the most common public author email and whether the call worked."""
+    if not re.fullmatch(r"[A-Za-z0-9-]+", username):
+        return "", False
+    try:
+        response = requests.get(
+            "https://api.github.com/search/commits",
+            params={"q": f"author:{username}", "per_page": 20},
+            headers=headers,
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if getattr(response, "status_code", 200) == 404:
+            return "", True
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return "", False
+        counts: Counter[str] = Counter()
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            commit = item.get("commit")
+            if not isinstance(commit, dict):
+                continue
+            author = commit.get("author")
+            if not isinstance(author, dict):
+                continue
+            email = _public_email(author.get("email"))
+            if email:
+                counts[email] += 1
+        return (counts.most_common(1)[0][0] if counts else ""), True
+    except Exception:  # noqa: BLE001 - email lookup is best effort
+        return "", False
+
+
+def _fetch_public_email(
+    site: str,
+    username: str,
+    timeout: float,
+    proxies: dict[str, str] | None,
+) -> tuple[dict[str, str], bool]:
+    headers = {"User-Agent": "Sherlock-Web", "Accept": "application/json"}
+    if site == "GitHub":
+        record: dict[str, str] = {}
+        github_headers = {
+            **headers,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        token = None if proxies else os.environ.get("GITHUB_TOKEN")
+        if token:
+            github_headers["Authorization"] = f"Bearer {token}"
+        profile_ok = False
+        try:
+            response = requests.get(
+                f"https://api.github.com/users/{quote(username, safe='')}",
+                headers=github_headers,
+                proxies=proxies,
+                timeout=timeout,
+            )
+            if getattr(response, "status_code", 200) == 404:
+                profile_ok = True
+            else:
+                response.raise_for_status()
+                profile = response.json()
+                if isinstance(profile, dict):
+                    profile_ok = True
+                    email = _public_email(profile.get("email"))
+                    if email:
+                        record = {
+                            "email": email,
+                            "source": EMAIL_SOURCE_GITHUB_PROFILE,
+                        }
+        except Exception:  # noqa: BLE001, S110 - email lookup is best effort
+            pass
+        commit_ok = True
+        if not record and not username.casefold().endswith("[bot]"):
+            email, commit_ok = _github_commit_email(
+                username, github_headers, proxies, timeout
+            )
+            if email:
+                record = {"email": email, "source": EMAIL_SOURCE_GITHUB_COMMITS}
+        return record, bool(record) or (profile_ok and commit_ok)
+
+    if site == "GitLab":
+        record = {}
+        ok = False
+        try:
+            response = requests.get(
+                "https://gitlab.com/api/v4/users",
+                params={"username": username},
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+            )
+            if getattr(response, "status_code", 200) == 404:
+                return {}, True
+            response.raise_for_status()
+            users = response.json()
+            if isinstance(users, list):
+                ok = True
+                for user in users:
+                    if not isinstance(user, dict):
+                        continue
+                    if str(user.get("username", "")).casefold() != username.casefold():
+                        continue
+                    email = _public_email(user.get("public_email"))
+                    if email:
+                        record = {
+                            "email": email,
+                            "source": EMAIL_SOURCE_GITLAB_PROFILE,
+                        }
+                    break
+        except Exception:  # noqa: BLE001, S110 - email lookup is best effort
+            pass
+        return record, bool(record) or ok
+
+    return {}, False
+
+
+def lookup_public_emails(
+    username: str,
+    site_names: list[str],
+    timeout: float = 8,
+    proxy: str | None = None,
+) -> dict[str, dict[str, str]]:
+    """Read email addresses that GitHub and GitLab publish.
+
+    The result maps each site to an email and the public source of that email.
+    Both services hide private addresses, so this only returns data the account
+    owner has chosen to make public. Failures are ignored: email lookup must not
+    stop the main search. Successful results, including empty ones, are cached
+    for five minutes. A per-key lock stops two searches from repeating a call.
+    """
+    wanted = {name for name in site_names if name in EMAIL_LOOKUP_SITES}
+    if not wanted:
+        return {}
+
+    request_timeout = max(1.0, min(float(timeout), EMAIL_LOOKUP_TIMEOUT))
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    cacheable = proxies is None
+    results: dict[str, dict[str, str]] = {}
+
+    for site in EMAIL_LOOKUP_SITES:
+        if site not in wanted:
+            continue
+        with _email_key_lock(site, username):
+            cached = _cached_public_email(site, username)
+            if cached is not None:
+                if cached["email"]:
+                    results[site] = cached
+                continue
+            record, ok = _fetch_public_email(site, username, request_timeout, proxies)
+            if ok and cacheable:
+                _store_public_email(site, username, record)
+            if record:
+                results[site] = record
+
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Jobs
 # ---------------------------------------------------------------------------
@@ -259,6 +491,7 @@ class Job:
     include_nsfw: bool
     source: str
     client_ip: str
+    find_emails: bool = False
     state: str = "queued"
     current_username: str | None = None
     error: str | None = None
@@ -274,6 +507,8 @@ class Job:
             "username": username,
             "urlUser": result.site_url_user or "",
             "urlMain": "",
+            "email": "",
+            "emailSource": "",
             "status": str(result.status),
             "queryTime": (
                 round(result.query_time, 4) if result.query_time is not None else None
@@ -305,6 +540,21 @@ class Job:
                 row["urlUser"] = detail["urlUser"] or row["urlUser"]
                 row["urlMain"] = detail["urlMain"]
 
+    def apply_public_emails(
+        self, username: str, emails: dict[str, dict[str, str]]
+    ) -> None:
+        if not emails:
+            return
+        with self.lock:
+            for row in self.results:
+                if row["username"] != username:
+                    continue
+                record = emails.get(row["site"])
+                if not record or not record.get("email"):
+                    continue
+                row["email"] = record["email"]
+                row["emailSource"] = record.get("source", "")
+
     def set_current(self, username: str) -> None:
         with self.lock:
             self.current_username = username
@@ -323,6 +573,7 @@ class Job:
                 cursor = 0
             fresh = copy.deepcopy(rows[cursor:])
             counts = Counter(row["status"] for row in rows)
+            email_count = len({row["email"] for row in rows if row.get("email")})
             finished = self.finished_at or time.time()
             payload = {
                 "id": self.id,
@@ -336,6 +587,8 @@ class Job:
                 "error": self.error,
                 "source": self.source,
                 "includeNsfw": self.include_nsfw,
+                "findEmails": self.find_emails,
+                "emailCount": email_count,
                 "results": fresh,
                 "cursor": len(rows),
                 "stats": {
@@ -446,6 +699,14 @@ def run_job(job: Job, site_data: dict[str, dict[str, Any]]) -> None:
                 timeout=job.timeout,
             )
             job.apply_engine_details(username, engine_results)
+            if job.find_emails and not job.cancel_event.is_set():
+                emails = lookup_public_emails(
+                    username,
+                    job.site_names,
+                    timeout=job.timeout,
+                    proxy=job.proxy,
+                )
+                job.apply_public_emails(username, emails)
 
         if job.cancel_event.is_set():
             job.finish("cancelled")
@@ -473,6 +734,7 @@ class SearchRequest(BaseModel):
     timeout: float = 30
     proxy: str | None = None
     live_manifest: bool = False
+    find_emails: bool = False
 
 
 def normalize_usernames(raw: list[str]) -> list[str]:
@@ -572,6 +834,7 @@ def api_meta():
         "features": {
             "proxy": settings.allow_proxy,
             "liveManifest": settings.allow_live_manifest,
+            "publicEmails": settings.allow_email_lookup,
         },
     }
 
@@ -620,6 +883,10 @@ def api_search(payload: SearchRequest, request: Request):
         raise HTTPException(
             status_code=400, detail="The live site list is turned off on this server."
         )
+    if payload.find_emails and not settings.allow_email_lookup:
+        raise HTTPException(
+            status_code=400, detail="Public email lookup is turned off on this server."
+        )
 
     proxy = validate_proxy(payload.proxy)
     if proxy and not settings.allow_proxy:
@@ -659,6 +926,7 @@ def api_search(payload: SearchRequest, request: Request):
         include_nsfw=payload.include_nsfw,
         source=source,
         client_ip=client_ip,
+        find_emails=payload.find_emails,
     )
     with jobs_lock:
         active = [
@@ -694,6 +962,7 @@ def api_search(payload: SearchRequest, request: Request):
         "sites": len(site_data),
         "total": job.total,
         "source": source,
+        "findEmails": job.find_emails,
     }
 
 
@@ -765,6 +1034,15 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
     if fmt == "txt":
         found = [row for row in rows if row["status"] == "Claimed"]
         lines = [row["urlUser"] for row in found if row["urlUser"]]
+        emails = [row for row in rows if row.get("email")]
+        if emails:
+            lines.append("")
+            lines.append("Public emails:")
+            for row in emails:
+                lines.append(
+                    f"{row['username']} | {row['site']} | {row['email']} | "
+                    f"{row.get('emailSource', '')}"
+                )
         lines.append(f"Total Websites Username Detected On : {len(found)}")
         return Response(
             content="\n".join(lines) + "\n",
@@ -784,6 +1062,8 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                 "exists",
                 "http_status",
                 "response_time_s",
+                "public_email",
+                "public_email_source",
             ]
         )
         for row in rows:
@@ -796,6 +1076,8 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                     row["status"],
                     row["httpStatus"] if row["httpStatus"] is not None else "",
                     row["queryTime"] if row["queryTime"] is not None else "",
+                    spreadsheet_safe(row.get("email", "")),
+                    spreadsheet_safe(row.get("emailSource", "")),
                 ]
             )
         return Response(
@@ -827,6 +1109,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
         "exists",
         "http_status",
         "response_time_s",
+        "public_email",
+        "public_email_source",
     ]
     sheet.append(columns)
 
@@ -847,6 +1131,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
                 row["status"],
                 row["httpStatus"] if row["httpStatus"] is not None else "",
                 row["queryTime"] if row["queryTime"] is not None else "",
+                spreadsheet_safe(row.get("email", "")),
+                spreadsheet_safe(row.get("emailSource", "")),
             ]
         )
         row_index = sheet.max_row
@@ -856,10 +1142,10 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
                 cell.hyperlink = cell.value
                 cell.font = link_font
 
-    widths = [18, 22, 32, 46, 12, 12, 16]
+    widths = [18, 22, 32, 46, 12, 12, 16, 30, 22]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-    for column in ("E", "F", "G"):
+    for column in ("E", "F", "G", "H", "I"):
         for cell in sheet[column][1:]:
             cell.alignment = Alignment(horizontal="left")
     sheet.freeze_panes = "A2"

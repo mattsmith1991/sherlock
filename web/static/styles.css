@@ -1261,6 +1261,15 @@ a.result-row:hover {
   text-overflow: ellipsis;
 }
 
+.site-email {
+  display: block;
+  margin-top: 2px;
+  color: var(--blue);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;
