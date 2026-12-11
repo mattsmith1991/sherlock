@@ -12,10 +12,10 @@ on:
       - '**/*.ini'
       - '**/*.toml'
       - 'Dockerfile'
+  # Run on every branch push, so each branch gets the same checks as master.
   push:
     branches:
-      - master
-      - release/**
+      - '**'
     paths:
       - '.github/workflows/regression.yml'
       - '**/*.json'
@@ -26,6 +26,9 @@ on:
 
 jobs:
   tox-lint:
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     # Linting is run through tox to ensure that the same linter
     # is used by local runners
@@ -42,6 +45,9 @@ jobs:
       - name: Run tox linting environment
         run: tox -e lint
   tox-matrix:
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ${{ matrix.os }}
     strategy:
       # We want to know what specific versions it fails on
@@ -74,6 +80,9 @@ jobs:
       - name: Run tox
         run: tox
   docker-build-test:
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
