@@ -2,6 +2,8 @@ name: Web App CI
 
 # Runs on every branch push, so the tests and the image can be checked without
 # a pull request or an approval step. workflow_dispatch allows a manual run.
+# The tests are offline, and the real GitHub search runs in the nightly canary
+# (web-canary.yml), so network or GitHub changes do not fail a branch push.
 
 on:
   push:
@@ -20,6 +22,8 @@ permissions:
   contents: read
 
 jobs:
+  # Offline tests with a fake engine. The real GitHub search runs in the
+  # nightly canary, so a network change cannot fail a branch push.
   web-api-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -80,33 +84,6 @@ jobs:
           done
           docker inspect --format '{{json .State.Health}}' sherlock-web
           exit 1
-      - name: Run a real search
-        run: |
-          job_id=$(curl -fsS -X POST http://127.0.0.1:3000/api/search \
-            -H 'Content-Type: application/json' \
-            -d '{"usernames":["torvalds"],"sites":["GitHub"],"timeout":20}' \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-          echo "Job: $job_id"
-          state=queued
-          for attempt in $(seq 1 60); do
-            curl -fsS "http://127.0.0.1:3000/api/jobs/$job_id" -o job.json
-            state=$(python3 -c 'import json; print(json.load(open("job.json"))["state"])')
-            if [ "$state" != "queued" ] && [ "$state" != "running" ]; then
-              break
-            fi
-            sleep 2
-          done
-          python3 - <<'PY'
-          import json
-          job = json.load(open("job.json"))
-          assert job["state"] == "done", job
-          rows = [row for row in job["results"] if row["site"] == "GitHub"]
-          assert rows, job["results"]
-          row = rows[0]
-          assert row["username"] == "torvalds", row
-          assert row["status"] == "Claimed", row
-          print("search:", row["username"], "on", row["site"], "->", row["status"], row["urlUser"])
-          PY
       - name: Stop container
         if: always()
         run: |

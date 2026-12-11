@@ -1,0 +1,76 @@
+name: Nightly Web Canary
+
+# Checks a real GitHub search once a day. This check is not part of the push
+# workflow, so a network problem or a GitHub change cannot fail a branch push.
+# Run it by hand with workflow_dispatch when needed.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  github-search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install the web extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[web]"
+      - name: Start the app
+        run: |
+          python -m web.app > canary.log 2>&1 &
+          echo $! > canary.pid
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The app did not answer /api/health."
+          cat canary.log
+          exit 1
+      - name: Run a real GitHub search
+        run: |
+          job_id=$(curl -fsS -X POST http://127.0.0.1:3000/api/search \
+            -H 'Content-Type: application/json' \
+            -d '{"usernames":["torvalds"],"sites":["GitHub"],"timeout":20}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          echo "Job: $job_id"
+          state=queued
+          for attempt in $(seq 1 60); do
+            curl -fsS "http://127.0.0.1:3000/api/jobs/$job_id" -o job.json
+            state=$(python3 -c 'import json; print(json.load(open("job.json"))["state"])')
+            if [ "$state" != "queued" ] && [ "$state" != "running" ]; then
+              break
+            fi
+            sleep 2
+          done
+          python3 - <<'PY'
+          import json
+          job = json.load(open("job.json"))
+          assert job["state"] == "done", job
+          rows = [row for row in job["results"] if row["site"] == "GitHub"]
+          assert rows, job["results"]
+          row = rows[0]
+          assert row["username"] == "torvalds", row
+          assert row["status"] == "Claimed", row
+          print("search:", row["username"], "on", row["site"], "->", row["status"], row["urlUser"])
+          PY
+      - name: Show the app log
+        if: always()
+        run: |
+          if [ -f canary.pid ]; then
+            kill "$(cat canary.pid)" 2>/dev/null || true
+          fi
+          cat canary.log || true
