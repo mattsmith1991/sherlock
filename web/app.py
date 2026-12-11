@@ -102,6 +102,7 @@ MAX_USERNAME_LENGTH = 64
 LIVE_CACHE_SECONDS = 10 * 60
 TERMINAL_STATES = {"done", "cancelled", "error"}
 STATUS_RANK = {"Claimed": 0, "Unknown": 1, "WAF": 2, "Illegal": 3, "Available": 4}
+FORMULA_STARTS = ("=", "+", "-", "@")
 
 app = FastAPI(
     title="Sherlock Web",
@@ -717,6 +718,13 @@ def api_cancel(job_id: str):
     return {"id": job.id, "state": job.state, "cancelling": True}
 
 
+def spreadsheet_safe(value: Any) -> Any:
+    """Keep a value from being read as a formula by a spreadsheet app."""
+    if isinstance(value, str) and value.startswith(FORMULA_STARTS):
+        return "'" + value
+    return value
+
+
 @app.get("/api/jobs/{job_id}/export/{fmt}")
 def api_export(job_id: str, fmt: str, found_only: bool = False):
     job = get_job(job_id)
@@ -781,7 +789,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
         for row in rows:
             writer.writerow(
                 [
-                    row["username"],
+                    spreadsheet_safe(row["username"]),
                     row["site"],
                     row["urlMain"],
                     row["urlUser"],
@@ -832,7 +840,7 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
     for row in rows:
         sheet.append(
             [
-                row["username"],
+                spreadsheet_safe(row["username"]),
                 row["site"],
                 row["urlMain"],
                 row["urlUser"],

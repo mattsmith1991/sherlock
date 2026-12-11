@@ -643,6 +643,54 @@ def test_export_xlsx(client, finished_job):
     assert link_cell.hyperlink.target == "https://github.example/alice"
 
 
+@pytest.mark.parametrize(
+    "username, expected",
+    [
+        ("=2+2", "'=2+2"),
+        ("+2+2", "'+2+2"),
+        ("-2+2", "'-2+2"),
+        ("@SUM(A1:A2)", "'@SUM(A1:A2)"),
+        ("alice", "alice"),
+    ],
+)
+def test_export_csv_sanitizes_formula_usernames(
+    client, monkeypatch, username, expected
+):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, usernames=[username], sites=["GitHub"])
+    wait_for(client, data["id"])
+
+    response = client.get(f"/api/jobs/{data['id']}/export/csv")
+    assert response.status_code == 200, response.text
+    rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert [row["username"] for row in rows] == [expected]
+
+
+@pytest.mark.parametrize(
+    "username, expected",
+    [
+        ("=2+2", "'=2+2"),
+        ("+2+2", "'+2+2"),
+        ("-2+2", "'-2+2"),
+        ("@SUM(A1:A2)", "'@SUM(A1:A2)"),
+        ("alice", "alice"),
+    ],
+)
+def test_export_xlsx_sanitizes_formula_usernames(
+    client, monkeypatch, username, expected
+):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    data = start_search(client, usernames=[username], sites=["GitHub"])
+    wait_for(client, data["id"])
+
+    response = client.get(f"/api/jobs/{data['id']}/export/xlsx")
+    assert response.status_code == 200, response.text
+    sheet = load_workbook(io.BytesIO(response.content))["sherlock"]
+    cell = sheet.cell(row=2, column=1)
+    assert cell.value == expected
+    assert cell.data_type == "s"
+
+
 def test_export_txt(client, finished_job):
     response = client.get(f"/api/jobs/{finished_job}/export/txt")
     assert response.status_code == 200
