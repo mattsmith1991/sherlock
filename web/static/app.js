@@ -658,6 +658,7 @@
           row.urlUser,
           row.email,
           row.emailSource,
+          row.emailSourceUrl,
           row.context,
         ]
           .filter(Boolean)
@@ -675,13 +676,7 @@
   function createResultRow(row) {
     const meta = statusMeta(row.status);
     const claimed = row.status === "Claimed" && Boolean(row.urlUser);
-    const node = document.createElement(claimed ? "a" : "div");
-    node.className = `result-row is-${meta.tone}`;
-    if (claimed) {
-      node.href = row.urlUser;
-      node.target = "_blank";
-      node.rel = "noopener noreferrer";
-    }
+    const node = el("div", `result-row is-${meta.tone}`);
     if (row.context) node.title = row.context;
 
     const avatar = el("span", "site-avatar");
@@ -702,12 +697,16 @@
       subline = "Username format is not allowed here";
     }
     main.append(line, el("span", "site-host", subline));
-    if (row.email) {
-      const source = row.emailSource ? ` (${row.emailSource})` : "";
-      const email = el("span", "site-email", `Public email${source}: ${row.email}`);
-      email.title = row.emailSource ? `${row.email} — ${row.emailSource}` : row.email;
-      main.append(email);
+
+    const profile = document.createElement(claimed ? "a" : "div");
+    profile.className = "result-profile";
+    if (claimed) {
+      profile.href = row.urlUser;
+      profile.target = "_blank";
+      profile.rel = "noopener noreferrer";
+      profile.setAttribute("aria-label", `Open ${row.site} profile for @${row.username}`);
     }
+    profile.append(avatar, main);
 
     const pill = el("span", `status-pill ${meta.tone}`);
     pill.append(el("span", "pill-dot"), document.createTextNode(meta.label));
@@ -727,10 +726,41 @@
         : "—"
     );
 
-    const open = el("span", "row-open");
-    if (claimed) open.append(svgIcon("i-external", "icon icon-sm"));
+    const open = document.createElement(claimed ? "a" : "span");
+    open.className = "row-open";
+    if (claimed) {
+      open.href = row.urlUser;
+      open.target = "_blank";
+      open.rel = "noopener noreferrer";
+      open.tabIndex = -1;
+      open.setAttribute("aria-hidden", "true");
+      open.append(svgIcon("i-external", "icon icon-sm"));
+    }
 
-    node.append(avatar, main, pill, timing, code, open);
+    node.append(profile, pill, timing, code, open);
+
+    if (row.email) {
+      const emailRow = el("div", "result-email");
+      emailRow.append(el("span", "site-email", `Public email: ${row.email}`));
+      if (row.emailSourceUrl) {
+        const source = document.createElement("a");
+        source.className = "email-source";
+        source.href = row.emailSourceUrl;
+        source.target = "_blank";
+        source.rel = "noopener noreferrer";
+        source.append(
+          document.createTextNode(
+            row.emailSource ? `Open ${row.emailSource}` : "Open source"
+          ),
+          svgIcon("i-external", "icon icon-xs")
+        );
+        emailRow.append(source);
+      } else if (row.emailSource) {
+        emailRow.append(el("span", "email-source", row.emailSource));
+      }
+      node.append(emailRow);
+    }
+
     return node;
   }
 

@@ -105,7 +105,8 @@ It streams results as they arrive and adds a site picker, NSFW control, timeout
 option, and JSON, CSV, XLSX and TXT exports. An optional lookup shows public
 email addresses from GitHub and GitLab profiles and public GitHub commits.
 Results and exports show whether each address came from a profile or public
-commits. Private and no-reply addresses stay hidden.
+commits, with a link to that profile or commit. Private and no-reply addresses
+stay hidden.
 
 ### Run locally
 

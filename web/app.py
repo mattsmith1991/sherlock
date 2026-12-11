@@ -234,7 +234,7 @@ def describe_sites(manifest: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-_email_cache: dict[tuple[str, str], tuple[float, str, str]] = {}
+_email_cache: dict[tuple[str, str], tuple[float, str, str, str]] = {}
 _email_cache_lock = threading.Lock()
 
 
@@ -251,11 +251,11 @@ def _cached_public_email(site: str, username: str) -> dict[str, str] | None:
         cached = _email_cache.get(key)
         if cached is None:
             return None
-        expires, email, source = cached
+        expires, email, source, source_url = cached
         if expires <= now:
             _email_cache.pop(key, None)
             return None
-    return {"email": email, "source": source}
+    return {"email": email, "source": source, "url": source_url}
 
 
 def _store_public_email(site: str, username: str, record: dict[str, str]) -> None:
@@ -269,6 +269,7 @@ def _store_public_email(site: str, username: str, record: dict[str, str]) -> Non
             now + EMAIL_CACHE_SECONDS,
             record.get("email", ""),
             record.get("source", ""),
+            record.get("url", ""),
         )
 
 
@@ -279,6 +280,16 @@ def _public_email(value: Any) -> str:
     if "noreply" in value.casefold():
         return ""
     return value if EMAIL_PATTERN.fullmatch(value) else ""
+
+
+def _public_source_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    parsed = urlsplit(value)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return value
+    return ""
 
 
 _email_locks = tuple(threading.Lock() for _ in range(EMAIL_LOCK_STRIPES))
@@ -294,10 +305,10 @@ def _github_commit_email(
     headers: dict[str, str],
     proxies: dict[str, str] | None,
     timeout: float,
-) -> tuple[str, bool]:
-    """Return the most common public author email and whether the call worked."""
+) -> tuple[str, str, bool]:
+    """Return the most common public author email, a commit URL, and status."""
     if not re.fullmatch(r"[A-Za-z0-9-]+", username):
-        return "", False
+        return "", "", False
     try:
         response = requests.get(
             "https://api.github.com/search/commits",
@@ -307,12 +318,13 @@ def _github_commit_email(
             timeout=timeout,
         )
         if getattr(response, "status_code", 200) == 404:
-            return "", True
+            return "", "", True
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            return "", False
+            return "", "", False
         counts: Counter[str] = Counter()
+        urls: dict[str, str] = {}
         for item in payload.get("items") or []:
             if not isinstance(item, dict):
                 continue
@@ -325,9 +337,15 @@ def _github_commit_email(
             email = _public_email(author.get("email"))
             if email:
                 counts[email] += 1
-        return (counts.most_common(1)[0][0] if counts else ""), True
+                source_url = _public_source_url(item.get("html_url"))
+                if source_url and email not in urls:
+                    urls[email] = source_url
+        if not counts:
+            return "", "", True
+        best_email = counts.most_common(1)[0][0]
+        return best_email, urls.get(best_email, ""), True
     except Exception:  # noqa: BLE001 - email lookup is best effort
-        return "", False
+        return "", "", False
 
 
 def _fetch_public_email(
@@ -367,16 +385,22 @@ def _fetch_public_email(
                         record = {
                             "email": email,
                             "source": EMAIL_SOURCE_GITHUB_PROFILE,
+                            "url": _public_source_url(profile.get("html_url"))
+                            or f"https://github.com/{quote(username, safe='')}",
                         }
         except Exception:  # noqa: BLE001, S110 - email lookup is best effort
             pass
         commit_ok = True
         if not record and not username.casefold().endswith("[bot]"):
-            email, commit_ok = _github_commit_email(
+            email, source_url, commit_ok = _github_commit_email(
                 username, github_headers, proxies, timeout
             )
             if email:
-                record = {"email": email, "source": EMAIL_SOURCE_GITHUB_COMMITS}
+                record = {
+                    "email": email,
+                    "source": EMAIL_SOURCE_GITHUB_COMMITS,
+                    "url": source_url,
+                }
         return record, bool(record) or (profile_ok and commit_ok)
 
     if site == "GitLab":
@@ -406,6 +430,8 @@ def _fetch_public_email(
                         record = {
                             "email": email,
                             "source": EMAIL_SOURCE_GITLAB_PROFILE,
+                            "url": _public_source_url(user.get("web_url"))
+                            or f"https://gitlab.com/{quote(username, safe='')}",
                         }
                     break
         except Exception:  # noqa: BLE001, S110 - email lookup is best effort
@@ -509,6 +535,7 @@ class Job:
             "urlMain": "",
             "email": "",
             "emailSource": "",
+            "emailSourceUrl": "",
             "status": str(result.status),
             "queryTime": (
                 round(result.query_time, 4) if result.query_time is not None else None
@@ -554,6 +581,7 @@ class Job:
                     continue
                 row["email"] = record["email"]
                 row["emailSource"] = record.get("source", "")
+                row["emailSourceUrl"] = record.get("url", "")
 
     def set_current(self, username: str) -> None:
         with self.lock:
@@ -1041,7 +1069,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
             for row in emails:
                 lines.append(
                     f"{row['username']} | {row['site']} | {row['email']} | "
-                    f"{row.get('emailSource', '')}"
+                    f"{row.get('emailSource', '')} | {row.get('emailSourceUrl', '')}"
                 )
         lines.append(f"Total Websites Username Detected On : {len(found)}")
         return Response(
@@ -1064,6 +1092,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                 "response_time_s",
                 "public_email",
                 "public_email_source",
+                "public_email_source_url",
             ]
         )
         for row in rows:
@@ -1078,6 +1107,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                     row["queryTime"] if row["queryTime"] is not None else "",
                     spreadsheet_safe(row.get("email", "")),
                     spreadsheet_safe(row.get("emailSource", "")),
+                    spreadsheet_safe(row.get("emailSourceUrl", "")),
                 ]
             )
         return Response(
@@ -1111,6 +1141,7 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
         "response_time_s",
         "public_email",
         "public_email_source",
+        "public_email_source_url",
     ]
     sheet.append(columns)
 
@@ -1133,19 +1164,20 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
                 row["queryTime"] if row["queryTime"] is not None else "",
                 spreadsheet_safe(row.get("email", "")),
                 spreadsheet_safe(row.get("emailSource", "")),
+                spreadsheet_safe(row.get("emailSourceUrl", "")),
             ]
         )
         row_index = sheet.max_row
-        for column_index in (3, 4):
+        for column_index in (3, 4, 10):
             cell = sheet.cell(row=row_index, column=column_index)
             if isinstance(cell.value, str) and cell.value.startswith("http"):
                 cell.hyperlink = cell.value
                 cell.font = link_font
 
-    widths = [18, 22, 32, 46, 12, 12, 16, 30, 22]
+    widths = [18, 22, 32, 46, 12, 12, 16, 30, 22, 50]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-    for column in ("E", "F", "G", "H", "I"):
+    for column in ("E", "F", "G", "H", "I", "J"):
         for cell in sheet[column][1:]:
             cell.alignment = Alignment(horizontal="left")
     sheet.freeze_panes = "A2"

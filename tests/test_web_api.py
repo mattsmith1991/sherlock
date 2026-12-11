@@ -340,8 +340,16 @@ def test_public_email_lookup_reads_only_public_fields(monkeypatch):
     )
 
     assert emails == {
-        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"},
-        "GitLab": {"email": "alice@work.example", "source": "GitLab profile"},
+        "GitHub": {
+            "email": "alice@example.com",
+            "source": "GitHub profile",
+            "url": "https://github.com/alice",
+        },
+        "GitLab": {
+            "email": "alice@work.example",
+            "source": "GitLab profile",
+            "url": "https://gitlab.com/alice",
+        },
     }
     assert [call[0] for call in calls] == [
         "https://api.github.com/users/alice",
@@ -361,9 +369,18 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
         return FakeResponse(
             {
                 "items": [
-                    {"commit": {"author": {"email": "alice@example.com"}}},
-                    {"commit": {"author": {"email": "alice@example.com"}}},
-                    {"commit": {"author": {"email": "old@example.com"}}},
+                    {
+                        "html_url": "https://github.com/example/repo/commit/first",
+                        "commit": {"author": {"email": "alice@example.com"}},
+                    },
+                    {
+                        "html_url": "https://github.com/example/repo/commit/second",
+                        "commit": {"author": {"email": "alice@example.com"}},
+                    },
+                    {
+                        "html_url": "https://github.com/example/repo/commit/old",
+                        "commit": {"author": {"email": "old@example.com"}},
+                    },
                     {
                         "commit": {
                             "author": {"email": "123+alice@users.noreply.github.com"}
@@ -378,7 +395,11 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
     emails = web_app.lookup_public_emails("alice", ["GitHub"])
 
     assert emails == {
-        "GitHub": {"email": "alice@example.com", "source": "GitHub commits"}
+        "GitHub": {
+            "email": "alice@example.com",
+            "source": "GitHub commits",
+            "url": "https://github.com/example/repo/commit/first",
+        }
     }
     assert calls[1][0] == "https://api.github.com/search/commits"
     assert calls[1][1]["params"] == {"q": "author:alice", "per_page": 20}
@@ -461,7 +482,11 @@ def test_public_email_lookup_does_not_cache_failures(monkeypatch):
 
     assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
     assert web_app.lookup_public_emails("alice", ["GitHub"]) == {
-        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"}
+        "GitHub": {
+            "email": "alice@example.com",
+            "source": "GitHub profile",
+            "url": "https://github.com/alice",
+        }
     }
     assert profile_calls == 2
 
@@ -491,8 +516,20 @@ def test_public_email_lookup_coalesces_concurrent_calls(monkeypatch):
 
     assert calls == 1
     assert results == [
-        {"GitHub": {"email": "alice@example.com", "source": "GitHub profile"}},
-        {"GitHub": {"email": "alice@example.com", "source": "GitHub profile"}},
+        {
+            "GitHub": {
+                "email": "alice@example.com",
+                "source": "GitHub profile",
+                "url": "https://github.com/alice",
+            }
+        },
+        {
+            "GitHub": {
+                "email": "alice@example.com",
+                "source": "GitHub profile",
+                "url": "https://github.com/alice",
+            }
+        },
     ]
 
 
@@ -532,12 +569,25 @@ def test_public_email_lookup_proxy_omits_token_and_cache(monkeypatch):
     )
 
     expected = {
-        "GitHub": {"email": "alice@example.com", "source": "GitHub profile"}
+        "GitHub": {
+            "email": "alice@example.com",
+            "source": "GitHub profile",
+            "url": "https://github.com/alice",
+        }
     }
     assert first == expected
     assert second == expected
     assert len(calls) == 2
     assert all("Authorization" not in call["headers"] for call in calls)
+
+
+def test_public_source_url_rejects_non_http_values():
+    assert web_app._public_source_url("javascript:alert(1)") == ""
+    assert web_app._public_source_url("not a url") == ""
+    assert (
+        web_app._public_source_url("https://github.com/alice")
+        == "https://github.com/alice"
+    )
 
 
 def test_public_email_lookup_can_be_disabled(client, monkeypatch):
@@ -622,6 +672,7 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
             "GitHub": {
                 "email": "alice@example.com",
                 "source": "GitHub profile",
+                "url": "https://github.com/alice",
             }
         }
 
@@ -635,8 +686,10 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     reddit = next(row for row in done["results"] if row["site"] == "Reddit")
     assert github["email"] == "alice@example.com"
     assert github["emailSource"] == "GitHub profile"
+    assert github["emailSourceUrl"] == "https://github.com/alice"
     assert reddit["email"] == ""
     assert reddit["emailSource"] == ""
+    assert reddit["emailSourceUrl"] == ""
     assert done["findEmails"] is True
     assert done["emailCount"] == 1
     assert calls == [("alice", list(SITES), 5.0, None)]
@@ -652,10 +705,12 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     github_csv = next(row for row in csv_rows if row["name"] == "GitHub")
     assert github_csv["public_email"] == "alice@example.com"
     assert github_csv["public_email_source"] == "GitHub profile"
+    assert github_csv["public_email_source_url"] == "https://github.com/alice"
 
     payload = client.get(f"/api/jobs/{data['id']}/export/json").json()
     github_json = next(row for row in payload["results"] if row["site"] == "GitHub")
     assert github_json["emailSource"] == "GitHub profile"
+    assert github_json["emailSourceUrl"] == "https://github.com/alice"
 
     workbook = load_workbook(
         io.BytesIO(client.get(f"/api/jobs/{data['id']}/export/xlsx").content)
@@ -669,10 +724,16 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     )
     assert sheet.cell(row=github_xlsx, column=8).value == "alice@example.com"
     assert sheet.cell(row=github_xlsx, column=9).value == "GitHub profile"
+    source_cell = sheet.cell(row=github_xlsx, column=10)
+    assert source_cell.value == "https://github.com/alice"
+    assert source_cell.hyperlink.target == "https://github.com/alice"
 
     txt_lines = client.get(f"/api/jobs/{data['id']}/export/txt").text.splitlines()
     assert "Public emails:" in txt_lines
-    assert "alice | GitHub | alice@example.com | GitHub profile" in txt_lines
+    assert (
+        "alice | GitHub | alice@example.com | GitHub profile | "
+        "https://github.com/alice"
+    ) in txt_lines
     assert txt_lines[-1] == "Total Websites Username Detected On : 1"
 
 
@@ -685,6 +746,7 @@ def test_export_txt_includes_email_for_unclaimed_row(client, monkeypatch):
             "GitHub": {
                 "email": "alice@example.com",
                 "source": "GitHub profile",
+                "url": "https://github.com/alice",
             }
         },
     )
@@ -693,7 +755,10 @@ def test_export_txt_includes_email_for_unclaimed_row(client, monkeypatch):
     wait_for(client, data["id"])
 
     lines = client.get(f"/api/jobs/{data['id']}/export/txt").text.splitlines()
-    assert "alice | GitHub | alice@example.com | GitHub profile" in lines
+    assert (
+        "alice | GitHub | alice@example.com | GitHub profile | "
+        "https://github.com/alice"
+    ) in lines
     assert lines[-1] == "Total Websites Username Detected On : 0"
 
 
@@ -958,6 +1023,7 @@ def test_export_csv(client, finished_job):
         "response_time_s",
         "public_email",
         "public_email_source",
+        "public_email_source_url",
     ]
     assert {row["name"] for row in rows} == set(SITES)
     github = next(row for row in rows if row["name"] == "GitHub")
@@ -989,6 +1055,7 @@ def test_export_xlsx(client, finished_job):
         "response_time_s",
         "public_email",
         "public_email_source",
+        "public_email_source_url",
     ]
     names = {sheet.cell(row=index, column=2).value for index in (2, 3)}
     assert names == set(SITES)
