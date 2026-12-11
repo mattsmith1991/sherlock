@@ -105,8 +105,11 @@ It streams results as they arrive and adds a site picker, NSFW control, timeout
 option, and JSON, CSV, XLSX and TXT exports. An optional lookup shows public
 email addresses from GitHub and GitLab profiles and public GitHub commits.
 Results and exports show whether each address came from a profile or public
-commits, with a link to that profile or commit. Private and no-reply addresses
-stay hidden.
+commits, with a link to that profile or commit. The page groups unique public
+emails for each username. Each source shows the commit date and repository, or
+the profile update date when the service reports it. JSON adds `emailSummary`,
+CSV appends an email summary section, and XLSX adds an `emails` sheet. Private
+and no-reply addresses stay hidden.
 
 ### Run locally
 

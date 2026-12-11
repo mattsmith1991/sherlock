@@ -234,7 +234,7 @@ def describe_sites(manifest: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-_email_cache: dict[tuple[str, str], tuple[float, str, str, str]] = {}
+_email_cache: dict[tuple[str, str], tuple[float, str, str, str, str, str]] = {}
 _email_cache_lock = threading.Lock()
 
 
@@ -251,11 +251,16 @@ def _cached_public_email(site: str, username: str) -> dict[str, str] | None:
         cached = _email_cache.get(key)
         if cached is None:
             return None
-        expires, email, source, source_url = cached
+        expires, email, source, source_url, source_date, repository = cached
         if expires <= now:
             _email_cache.pop(key, None)
             return None
-    return {"email": email, "source": source, "url": source_url}
+    record = {"email": email, "source": source, "url": source_url}
+    if source_date:
+        record["date"] = source_date
+    if repository:
+        record["repository"] = repository
+    return record
 
 
 def _store_public_email(site: str, username: str, record: dict[str, str]) -> None:
@@ -270,6 +275,8 @@ def _store_public_email(site: str, username: str, record: dict[str, str]) -> Non
             record.get("email", ""),
             record.get("source", ""),
             record.get("url", ""),
+            record.get("date", ""),
+            record.get("repository", ""),
         )
 
 
@@ -292,6 +299,13 @@ def _public_source_url(value: Any) -> str:
     return ""
 
 
+def _public_source_date(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", value.strip())
+    return match.group(1) if match else ""
+
+
 _email_locks = tuple(threading.Lock() for _ in range(EMAIL_LOCK_STRIPES))
 
 
@@ -300,15 +314,30 @@ def _email_key_lock(site: str, username: str) -> threading.Lock:
     return _email_locks[hash(key) % len(_email_locks)]
 
 
+def _commit_repository(item: dict[str, Any]) -> str:
+    repository = item.get("repository")
+    if isinstance(repository, dict):
+        full_name = repository.get("full_name")
+        if isinstance(full_name, str) and full_name.strip():
+            return full_name.strip()
+    source_url = _public_source_url(item.get("html_url"))
+    if not source_url:
+        return ""
+    parts = urlsplit(source_url).path.strip("/").split("/")
+    if len(parts) >= 4 and parts[2] == "commit":
+        return f"{parts[0]}/{parts[1]}"
+    return ""
+
+
 def _github_commit_email(
     username: str,
     headers: dict[str, str],
     proxies: dict[str, str] | None,
     timeout: float,
-) -> tuple[str, str, bool]:
-    """Return the most common public author email, a commit URL, and status."""
+) -> tuple[str, str, str, str, bool]:
+    """Return the most common public author email, its commit, and status."""
     if not re.fullmatch(r"[A-Za-z0-9-]+", username):
-        return "", "", False
+        return "", "", "", "", False
     try:
         response = requests.get(
             "https://api.github.com/search/commits",
@@ -318,13 +347,13 @@ def _github_commit_email(
             timeout=timeout,
         )
         if getattr(response, "status_code", 200) == 404:
-            return "", "", True
+            return "", "", "", "", True
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            return "", "", False
+            return "", "", "", "", False
         counts: Counter[str] = Counter()
-        urls: dict[str, str] = {}
+        commits: dict[str, tuple[str, str, str]] = {}
         for item in payload.get("items") or []:
             if not isinstance(item, dict):
                 continue
@@ -335,17 +364,31 @@ def _github_commit_email(
             if not isinstance(author, dict):
                 continue
             email = _public_email(author.get("email"))
-            if email:
-                counts[email] += 1
-                source_url = _public_source_url(item.get("html_url"))
-                if source_url and email not in urls:
-                    urls[email] = source_url
+            if not email:
+                continue
+            counts[email] += 1
+            source_url = _public_source_url(item.get("html_url"))
+            source_date = _public_source_date(author.get("date"))
+            if not source_date:
+                committer = commit.get("committer")
+                if isinstance(committer, dict):
+                    source_date = _public_source_date(committer.get("date"))
+            current = commits.get(email)
+            if current is None or (not current[0] and source_url):
+                commits[email] = (
+                    source_url,
+                    source_date,
+                    _commit_repository(item),
+                )
         if not counts:
-            return "", "", True
+            return "", "", "", "", True
         best_email = counts.most_common(1)[0][0]
-        return best_email, urls.get(best_email, ""), True
+        source_url, source_date, repository = commits.get(
+            best_email, ("", "", "")
+        )
+        return best_email, source_url, source_date, repository, True
     except Exception:  # noqa: BLE001 - email lookup is best effort
-        return "", "", False
+        return "", "", "", "", False
 
 
 def _fetch_public_email(
@@ -388,12 +431,15 @@ def _fetch_public_email(
                             "url": _public_source_url(profile.get("html_url"))
                             or f"https://github.com/{quote(username, safe='')}",
                         }
+                        source_date = _public_source_date(profile.get("updated_at"))
+                        if source_date:
+                            record["date"] = source_date
         except Exception:  # noqa: BLE001, S110 - email lookup is best effort
             pass
         commit_ok = True
         if not record and not username.casefold().endswith("[bot]"):
-            email, source_url, commit_ok = _github_commit_email(
-                username, github_headers, proxies, timeout
+            email, source_url, source_date, repository, commit_ok = (
+                _github_commit_email(username, github_headers, proxies, timeout)
             )
             if email:
                 record = {
@@ -401,6 +447,10 @@ def _fetch_public_email(
                     "source": EMAIL_SOURCE_GITHUB_COMMITS,
                     "url": source_url,
                 }
+                if source_date:
+                    record["date"] = source_date
+                if repository:
+                    record["repository"] = repository
         return record, bool(record) or (profile_ok and commit_ok)
 
     if site == "GitLab":
@@ -433,6 +483,9 @@ def _fetch_public_email(
                             "url": _public_source_url(user.get("web_url"))
                             or f"https://gitlab.com/{quote(username, safe='')}",
                         }
+                        source_date = _public_source_date(user.get("updated_at"))
+                        if source_date:
+                            record["date"] = source_date
                     break
         except Exception:  # noqa: BLE001, S110 - email lookup is best effort
             pass
@@ -480,6 +533,90 @@ def lookup_public_emails(
                 results[site] = record
 
     return results
+
+
+def build_email_summary(
+    rows: list[dict[str, Any]], usernames: list[str]
+) -> list[dict[str, Any]]:
+    """Group unique public emails by username with their sources."""
+    groups: dict[str, dict[str, Any]] = {}
+    entries: dict[tuple[str, str], dict[str, Any]] = {}
+    source_keys: set[tuple[str, str, str, str]] = set()
+
+    for row in rows:
+        email = str(row.get("email") or "").strip()
+        if not email:
+            continue
+        username = str(row.get("username") or "")
+        group = groups.get(username)
+        if group is None:
+            group = {"username": username, "emails": []}
+            groups[username] = group
+
+        entry_key = (username, email.casefold())
+        entry = entries.get(entry_key)
+        if entry is None:
+            entry = {"email": email, "sources": []}
+            entries[entry_key] = entry
+            group["emails"].append(entry)
+
+        site = str(row.get("site") or "")
+        source = str(row.get("emailSource") or "")
+        url = str(row.get("emailSourceUrl") or "")
+        source_key = (username, site.casefold(), source.casefold(), url)
+        if source_key in source_keys:
+            continue
+        source_keys.add(source_key)
+        entry["sources"].append(
+            {
+                "site": site,
+                "source": source,
+                "url": url,
+                "date": str(row.get("emailSourceDate") or ""),
+                "repository": str(row.get("emailSourceRepository") or ""),
+            }
+        )
+
+    order = {name: index for index, name in enumerate(usernames)}
+    summary = sorted(
+        groups.values(),
+        key=lambda group: (
+            order.get(group["username"], len(order)),
+            group["username"].casefold(),
+        ),
+    )
+    for group in summary:
+        group["emails"].sort(key=lambda item: item["email"].casefold())
+        for entry in group["emails"]:
+            entry["sources"].sort(
+                key=lambda source: (
+                    source["site"].casefold(),
+                    source["source"].casefold(),
+                    source["url"],
+                )
+            )
+    return summary
+
+
+def email_summary_rows(summary: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Flatten the summary to one row per source for CSV and XLSX."""
+    rows: list[dict[str, str]] = []
+    for group in summary:
+        for item in group["emails"]:
+            sources = item["sources"] or [{"site": "", "source": "", "url": ""}]
+            for source in sources:
+                rows.append(
+                    {
+                        "username": group["username"],
+                        "email": item["email"],
+                        "site": source["site"],
+                        "source": source["source"],
+                        "url": source["url"],
+                        "date": source.get("date", ""),
+                        "repository": source.get("repository", ""),
+                    }
+                )
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +673,8 @@ class Job:
             "email": "",
             "emailSource": "",
             "emailSourceUrl": "",
+            "emailSourceDate": "",
+            "emailSourceRepository": "",
             "status": str(result.status),
             "queryTime": (
                 round(result.query_time, 4) if result.query_time is not None else None
@@ -582,6 +721,8 @@ class Job:
                 row["email"] = record["email"]
                 row["emailSource"] = record.get("source", "")
                 row["emailSourceUrl"] = record.get("url", "")
+                row["emailSourceDate"] = record.get("date", "")
+                row["emailSourceRepository"] = record.get("repository", "")
 
     def set_current(self, username: str) -> None:
         with self.lock:
@@ -602,6 +743,7 @@ class Job:
             fresh = copy.deepcopy(rows[cursor:])
             counts = Counter(row["status"] for row in rows)
             email_count = len({row["email"] for row in rows if row.get("email")})
+            email_summary = build_email_summary(rows, self.usernames)
             finished = self.finished_at or time.time()
             payload = {
                 "id": self.id,
@@ -617,6 +759,7 @@ class Job:
                 "includeNsfw": self.include_nsfw,
                 "findEmails": self.find_emails,
                 "emailCount": email_count,
+                "emailSummary": email_summary,
                 "results": fresh,
                 "cursor": len(rows),
                 "stats": {
@@ -1035,6 +1178,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
     rows = job.sorted_rows()
     if found_only:
         rows = [row for row in rows if row["status"] == "Claimed"]
+    summary = build_email_summary(rows, job.usernames)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", "-".join(job.usernames))[:48].strip("-")
@@ -1051,6 +1195,7 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
             "source": job.source,
             "state": job.state,
             "stats": job.snapshot(0)["stats"],
+            "emailSummary": summary,
             "results": rows,
         }
         return Response(
@@ -1067,10 +1212,18 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
             lines.append("")
             lines.append("Public emails:")
             for row in emails:
-                lines.append(
-                    f"{row['username']} | {row['site']} | {row['email']} | "
-                    f"{row.get('emailSource', '')} | {row.get('emailSourceUrl', '')}"
-                )
+                parts = [
+                    row["username"],
+                    row["site"],
+                    row["email"],
+                    row.get("emailSource", ""),
+                    row.get("emailSourceUrl", ""),
+                ]
+                if row.get("emailSourceDate"):
+                    parts.append(row["emailSourceDate"])
+                if row.get("emailSourceRepository"):
+                    parts.append(row["emailSourceRepository"])
+                lines.append(" | ".join(parts))
         lines.append(f"Total Websites Username Detected On : {len(found)}")
         return Response(
             content="\n".join(lines) + "\n",
@@ -1093,6 +1246,8 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                 "public_email",
                 "public_email_source",
                 "public_email_source_url",
+                "public_email_source_date",
+                "public_email_repository",
             ]
         )
         for row in rows:
@@ -1108,8 +1263,36 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
                     spreadsheet_safe(row.get("email", "")),
                     spreadsheet_safe(row.get("emailSource", "")),
                     spreadsheet_safe(row.get("emailSourceUrl", "")),
+                    spreadsheet_safe(row.get("emailSourceDate", "")),
+                    spreadsheet_safe(row.get("emailSourceRepository", "")),
                 ]
             )
+        summary_rows = email_summary_rows(summary)
+        if summary_rows:
+            writer.writerow([])
+            writer.writerow(
+                [
+                    "username",
+                    "public_email",
+                    "site",
+                    "public_email_source",
+                    "public_email_source_url",
+                    "public_email_source_date",
+                    "public_email_repository",
+                ]
+            )
+            for item in summary_rows:
+                writer.writerow(
+                    [
+                        spreadsheet_safe(item["username"]),
+                        spreadsheet_safe(item["email"]),
+                        item["site"],
+                        spreadsheet_safe(item["source"]),
+                        spreadsheet_safe(item["url"]),
+                        spreadsheet_safe(item["date"]),
+                        spreadsheet_safe(item["repository"]),
+                    ]
+                )
         return Response(
             content="\ufeff" + buffer.getvalue(),
             media_type="text/csv; charset=utf-8",
@@ -1117,13 +1300,15 @@ def api_export(job_id: str, fmt: str, found_only: bool = False):
         )
 
     return Response(
-        content=build_xlsx(rows),
+        content=build_xlsx(rows, summary),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=headers,
     )
 
 
-def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
+def build_xlsx(
+    rows: list[dict[str, Any]], email_summary: list[dict[str, Any]] | None = None
+) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -1142,6 +1327,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
         "public_email",
         "public_email_source",
         "public_email_source_url",
+        "public_email_source_date",
+        "public_email_repository",
     ]
     sheet.append(columns)
 
@@ -1165,6 +1352,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
                 spreadsheet_safe(row.get("email", "")),
                 spreadsheet_safe(row.get("emailSource", "")),
                 spreadsheet_safe(row.get("emailSourceUrl", "")),
+                spreadsheet_safe(row.get("emailSourceDate", "")),
+                spreadsheet_safe(row.get("emailSourceRepository", "")),
             ]
         )
         row_index = sheet.max_row
@@ -1174,14 +1363,58 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
                 cell.hyperlink = cell.value
                 cell.font = link_font
 
-    widths = [18, 22, 32, 46, 12, 12, 16, 30, 22, 50]
+    widths = [18, 22, 32, 46, 12, 12, 16, 30, 22, 50, 14, 28]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-    for column in ("E", "F", "G", "H", "I", "J"):
+    for column in ("E", "F", "G", "H", "I", "J", "K", "L"):
         for cell in sheet[column][1:]:
             cell.alignment = Alignment(horizontal="left")
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
+
+    summary_rows = email_summary_rows(email_summary or [])
+    if summary_rows:
+        email_sheet = workbook.create_sheet("emails")
+        email_sheet.append(
+            [
+                "username",
+                "public_email",
+                "site",
+                "public_email_source",
+                "public_email_source_url",
+                "public_email_source_date",
+                "public_email_repository",
+            ]
+        )
+        for cell in email_sheet[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+        for item in summary_rows:
+            email_sheet.append(
+                [
+                    spreadsheet_safe(item["username"]),
+                    spreadsheet_safe(item["email"]),
+                    item["site"],
+                    spreadsheet_safe(item["source"]),
+                    spreadsheet_safe(item["url"]),
+                    spreadsheet_safe(item["date"]),
+                    spreadsheet_safe(item["repository"]),
+                ]
+            )
+            row_index = email_sheet.max_row
+            cell = email_sheet.cell(row=row_index, column=5)
+            if isinstance(cell.value, str) and cell.value.startswith("http"):
+                cell.hyperlink = cell.value
+                cell.font = link_font
+
+        email_widths = [18, 30, 22, 24, 50, 14, 28]
+        for index, width in enumerate(email_widths, start=1):
+            email_sheet.column_dimensions[get_column_letter(index)].width = width
+        for column in ("B", "C", "D", "E", "F", "G"):
+            for cell in email_sheet[column][1:]:
+                cell.alignment = Alignment(horizontal="left")
+        email_sheet.freeze_panes = "A2"
+        email_sheet.auto_filter.ref = email_sheet.dimensions
 
     buffer = io.BytesIO()
     workbook.save(buffer)

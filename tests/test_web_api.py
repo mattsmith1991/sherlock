@@ -328,9 +328,20 @@ def test_public_email_lookup_reads_only_public_fields(monkeypatch):
     def fake_get(url, **kwargs):
         calls.append((url, kwargs))
         if url.startswith("https://api.github.com/users/"):
-            return FakeResponse({"email": "alice@example.com"})
+            return FakeResponse(
+                {
+                    "email": "alice@example.com",
+                    "updated_at": "2026-11-01T20:12:14Z",
+                }
+            )
         return FakeResponse(
-            [{"username": "Alice", "public_email": "alice@work.example"}]
+            [
+                {
+                    "username": "Alice",
+                    "public_email": "alice@work.example",
+                    "updated_at": "2026-09-05T10:00:00Z",
+                }
+            ]
         )
 
     monkeypatch.setattr(web_app.requests, "get", fake_get)
@@ -344,11 +355,13 @@ def test_public_email_lookup_reads_only_public_fields(monkeypatch):
             "email": "alice@example.com",
             "source": "GitHub profile",
             "url": "https://github.com/alice",
+            "date": "2026-11-01",
         },
         "GitLab": {
             "email": "alice@work.example",
             "source": "GitLab profile",
             "url": "https://gitlab.com/alice",
+            "date": "2026-09-05",
         },
     }
     assert [call[0] for call in calls] == [
@@ -371,11 +384,21 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
                 "items": [
                     {
                         "html_url": "https://github.com/example/repo/commit/first",
-                        "commit": {"author": {"email": "alice@example.com"}},
+                        "commit": {
+                            "author": {
+                                "email": "alice@example.com",
+                                "date": "2026-12-03T10:00:00Z",
+                            }
+                        },
                     },
                     {
                         "html_url": "https://github.com/example/repo/commit/second",
-                        "commit": {"author": {"email": "alice@example.com"}},
+                        "commit": {
+                            "author": {
+                                "email": "alice@example.com",
+                                "date": "2026-12-02T10:00:00Z",
+                            }
+                        },
                     },
                     {
                         "html_url": "https://github.com/example/repo/commit/old",
@@ -399,6 +422,8 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
             "email": "alice@example.com",
             "source": "GitHub commits",
             "url": "https://github.com/example/repo/commit/first",
+            "date": "2026-12-03",
+            "repository": "example/repo",
         }
     }
     assert calls[1][0] == "https://api.github.com/search/commits"
@@ -464,6 +489,35 @@ def test_public_email_lookup_caches_missing_profile(monkeypatch):
     assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
     assert web_app.lookup_public_emails("alice", ["GitHub"]) == {}
     assert len(calls) == 2
+
+
+def test_public_email_cache_keeps_source_date(monkeypatch):
+    calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return FakeResponse(
+            {
+                "email": "alice@example.com",
+                "html_url": "https://github.com/alice",
+                "updated_at": "2026-11-01T20:12:14Z",
+            }
+        )
+
+    monkeypatch.setattr(web_app.requests, "get", fake_get)
+
+    expected = {
+        "GitHub": {
+            "email": "alice@example.com",
+            "source": "GitHub profile",
+            "url": "https://github.com/alice",
+            "date": "2026-11-01",
+        }
+    }
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == expected
+    assert web_app.lookup_public_emails("alice", ["GitHub"]) == expected
+    assert calls == 1
 
 
 def test_public_email_lookup_does_not_cache_failures(monkeypatch):
@@ -673,6 +727,7 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
                 "email": "alice@example.com",
                 "source": "GitHub profile",
                 "url": "https://github.com/alice",
+                "date": "2026-11-01",
             }
         }
 
@@ -687,30 +742,69 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     assert github["email"] == "alice@example.com"
     assert github["emailSource"] == "GitHub profile"
     assert github["emailSourceUrl"] == "https://github.com/alice"
+    assert github["emailSourceDate"] == "2026-11-01"
+    assert github["emailSourceRepository"] == ""
     assert reddit["email"] == ""
     assert reddit["emailSource"] == ""
     assert reddit["emailSourceUrl"] == ""
+    assert reddit["emailSourceDate"] == ""
+    assert reddit["emailSourceRepository"] == ""
     assert done["findEmails"] is True
     assert done["emailCount"] == 1
+    assert done["emailSummary"] == [
+        {
+            "username": "alice",
+            "emails": [
+                {
+                    "email": "alice@example.com",
+                    "sources": [
+                        {
+                            "site": "GitHub",
+                            "source": "GitHub profile",
+                            "url": "https://github.com/alice",
+                            "date": "2026-11-01",
+                            "repository": "",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
     assert calls == [("alice", list(SITES), 5.0, None)]
 
-    csv_rows = list(
-        csv.DictReader(
-            io.StringIO(
-                client.get(f"/api/jobs/{data['id']}/export/csv")
-                .content.decode("utf-8-sig")
-            )
-        )
+    csv_text = (
+        client.get(f"/api/jobs/{data['id']}/export/csv")
+        .content.decode("utf-8-sig")
+        .replace("\r\n", "\n")
     )
+    results_text, summary_text = csv_text.split("\n\n", 1)
+    csv_rows = list(csv.DictReader(io.StringIO(results_text)))
     github_csv = next(row for row in csv_rows if row["name"] == "GitHub")
     assert github_csv["public_email"] == "alice@example.com"
     assert github_csv["public_email_source"] == "GitHub profile"
     assert github_csv["public_email_source_url"] == "https://github.com/alice"
+    assert github_csv["public_email_source_date"] == "2026-11-01"
+    assert github_csv["public_email_repository"] == ""
+    summary_rows = list(csv.DictReader(io.StringIO(summary_text)))
+    assert summary_rows == [
+        {
+            "username": "alice",
+            "public_email": "alice@example.com",
+            "site": "GitHub",
+            "public_email_source": "GitHub profile",
+            "public_email_source_url": "https://github.com/alice",
+            "public_email_source_date": "2026-11-01",
+            "public_email_repository": "",
+        }
+    ]
 
     payload = client.get(f"/api/jobs/{data['id']}/export/json").json()
+    assert payload["emailSummary"] == done["emailSummary"]
     github_json = next(row for row in payload["results"] if row["site"] == "GitHub")
     assert github_json["emailSource"] == "GitHub profile"
     assert github_json["emailSourceUrl"] == "https://github.com/alice"
+    assert github_json["emailSourceDate"] == "2026-11-01"
+    assert github_json["emailSourceRepository"] == ""
 
     workbook = load_workbook(
         io.BytesIO(client.get(f"/api/jobs/{data['id']}/export/xlsx").content)
@@ -724,17 +818,165 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     )
     assert sheet.cell(row=github_xlsx, column=8).value == "alice@example.com"
     assert sheet.cell(row=github_xlsx, column=9).value == "GitHub profile"
+    assert sheet.cell(row=github_xlsx, column=11).value == "2026-11-01"
+    assert sheet.cell(row=github_xlsx, column=12).value in (None, "")
     source_cell = sheet.cell(row=github_xlsx, column=10)
     assert source_cell.value == "https://github.com/alice"
     assert source_cell.hyperlink.target == "https://github.com/alice"
+
+    email_sheet = workbook["emails"]
+    assert [cell.value for cell in email_sheet[1]] == [
+        "username",
+        "public_email",
+        "site",
+        "public_email_source",
+        "public_email_source_url",
+        "public_email_source_date",
+        "public_email_repository",
+    ]
+    assert email_sheet.cell(row=2, column=1).value == "alice"
+    assert email_sheet.cell(row=2, column=2).value == "alice@example.com"
+    assert email_sheet.cell(row=2, column=4).value == "GitHub profile"
+    assert email_sheet.cell(row=2, column=6).value == "2026-11-01"
+    assert email_sheet.cell(row=2, column=7).value in (None, "")
+    email_link = email_sheet.cell(row=2, column=5)
+    assert email_link.value == "https://github.com/alice"
+    assert email_link.hyperlink.target == "https://github.com/alice"
 
     txt_lines = client.get(f"/api/jobs/{data['id']}/export/txt").text.splitlines()
     assert "Public emails:" in txt_lines
     assert (
         "alice | GitHub | alice@example.com | GitHub profile | "
-        "https://github.com/alice"
+        "https://github.com/alice | 2026-11-01"
     ) in txt_lines
     assert txt_lines[-1] == "Total Websites Username Detected On : 1"
+
+
+def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypatch):
+    monkeypatch.setattr(
+        web_app,
+        "run_sherlock",
+        fake_engine({"GitHub": ("Claimed", 200), "GitLab": ("Available", 404)}),
+    )
+    shared_email = "alice@example.com"
+
+    def fake_lookup(*args, **kwargs):
+        return {
+            "GitHub": {
+                "email": shared_email,
+                "source": "GitHub commits",
+                "url": "https://github.com/example/repo/commit/first",
+                "date": "2026-12-03",
+                "repository": "example/repo",
+            },
+            "GitLab": {
+                "email": shared_email,
+                "source": "GitLab profile",
+                "url": "https://gitlab.com/alice",
+                "date": "2026-10-01",
+            },
+        }
+
+    monkeypatch.setattr(web_app, "lookup_public_emails", fake_lookup)
+    data = start_search(
+        client, usernames=["alice"], sites=["GitHub", "GitLab"], find_emails=True
+    )
+    done = wait_for(client, data["id"])
+
+    assert done["emailSummary"] == [
+        {
+            "username": "alice",
+            "emails": [
+                {
+                    "email": shared_email,
+                    "sources": [
+                        {
+                            "site": "GitHub",
+                            "source": "GitHub commits",
+                            "url": "https://github.com/example/repo/commit/first",
+                            "date": "2026-12-03",
+                            "repository": "example/repo",
+                        },
+                        {
+                            "site": "GitLab",
+                            "source": "GitLab profile",
+                            "url": "https://gitlab.com/alice",
+                            "date": "2026-10-01",
+                            "repository": "",
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+
+    text = (
+        client.get(f"/api/jobs/{data['id']}/export/csv")
+        .content.decode("utf-8-sig")
+        .replace("\r\n", "\n")
+    )
+    _results_text, summary_text = text.split("\n\n", 1)
+    summary_rows = list(csv.DictReader(io.StringIO(summary_text)))
+    assert [row["public_email"] for row in summary_rows] == [shared_email, shared_email]
+    assert [row["site"] for row in summary_rows] == ["GitHub", "GitLab"]
+    assert [row["public_email_source_url"] for row in summary_rows] == [
+        "https://github.com/example/repo/commit/first",
+        "https://gitlab.com/alice",
+    ]
+    assert [row["public_email_source_date"] for row in summary_rows] == [
+        "2026-12-03",
+        "2026-10-01",
+    ]
+    assert [row["public_email_repository"] for row in summary_rows] == [
+        "example/repo",
+        "",
+    ]
+
+    github = next(row for row in done["results"] if row["site"] == "GitHub")
+    assert github["emailSourceDate"] == "2026-12-03"
+    assert github["emailSourceRepository"] == "example/repo"
+
+    workbook = load_workbook(
+        io.BytesIO(client.get(f"/api/jobs/{data['id']}/export/xlsx").content)
+    )
+    email_sheet = workbook["emails"]
+    assert email_sheet.max_row == 3
+    assert [email_sheet.cell(row=row, column=2).value for row in (2, 3)] == [
+        shared_email,
+        shared_email,
+    ]
+    assert email_sheet.cell(row=2, column=6).value == "2026-12-03"
+    assert email_sheet.cell(row=2, column=7).value == "example/repo"
+    assert email_sheet.cell(row=3, column=5).hyperlink.target == "https://gitlab.com/alice"
+    assert email_sheet.cell(row=3, column=6).value == "2026-10-01"
+
+
+def test_email_summary_groups_by_username(client, monkeypatch):
+    monkeypatch.setattr(web_app, "run_sherlock", fake_engine())
+    shared_email = "shared@example.com"
+
+    def fake_lookup(username, *args, **kwargs):
+        return {
+            "GitHub": {
+                "email": shared_email,
+                "source": "GitHub profile",
+                "url": f"https://github.com/{username}",
+            }
+        }
+
+    monkeypatch.setattr(web_app, "lookup_public_emails", fake_lookup)
+    data = start_search(
+        client, usernames=["alice", "bob"], sites=["GitHub"], find_emails=True
+    )
+    done = wait_for(client, data["id"])
+
+    assert [group["username"] for group in done["emailSummary"]] == ["alice", "bob"]
+    assert [
+        [item["email"] for item in group["emails"]] for group in done["emailSummary"]
+    ] == [[shared_email], [shared_email]]
+    assert [
+        group["emails"][0]["sources"][0]["url"] for group in done["emailSummary"]
+    ] == ["https://github.com/alice", "https://github.com/bob"]
 
 
 def test_export_txt_includes_email_for_unclaimed_row(client, monkeypatch):
@@ -992,6 +1234,7 @@ def test_export_json(client, finished_job):
 
     payload = response.json()
     assert payload["usernames"] == ["alice"]
+    assert payload["emailSummary"] == []
     assert payload["sitesChecked"] == 2
     assert payload["state"] == "done"
     assert payload["stats"]["claimed"] == 1
@@ -1013,6 +1256,7 @@ def test_export_csv(client, finished_job):
     text = response.content.decode("utf-8-sig")
     rows = list(csv.DictReader(io.StringIO(text)))
     assert len(rows) == 2
+    assert "\n\n" not in text
     assert list(rows[0]) == [
         "username",
         "name",
@@ -1024,6 +1268,8 @@ def test_export_csv(client, finished_job):
         "public_email",
         "public_email_source",
         "public_email_source_url",
+        "public_email_source_date",
+        "public_email_repository",
     ]
     assert {row["name"] for row in rows} == set(SITES)
     github = next(row for row in rows if row["name"] == "GitHub")
@@ -1042,6 +1288,7 @@ def test_export_xlsx(client, finished_job):
     assert "attachment" in response.headers["content-disposition"]
 
     workbook = load_workbook(io.BytesIO(response.content))
+    assert workbook.sheetnames == ["sherlock"]
     sheet = workbook["sherlock"]
     assert sheet.max_row == 3
     header = [cell.value for cell in sheet[1]]
@@ -1056,6 +1303,8 @@ def test_export_xlsx(client, finished_job):
         "public_email",
         "public_email_source",
         "public_email_source_url",
+        "public_email_source_date",
+        "public_email_repository",
     ]
     names = {sheet.cell(row=index, column=2).value for index in (2, 3)}
     assert names == set(SITES)

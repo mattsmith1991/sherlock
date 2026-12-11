@@ -36,6 +36,7 @@
     cancelling: false,
     pollFailures: 0,
     renderKey: "",
+    emailSummaryKey: "",
     view: "search",
     pickerSelection: new Set(),
     pickerShowNsfw: false,
@@ -342,6 +343,7 @@
     state.filter = "all";
     state.query = "";
     state.renderKey = "";
+    state.emailSummaryKey = "";
     state.cancelling = false;
     state.pollFailures = 0;
 
@@ -349,6 +351,9 @@
     $("#result-list").replaceChildren();
     $("#results-loading").hidden = false;
     $("#results-empty").hidden = true;
+    $("#email-summary").hidden = true;
+    $("#email-summary-groups").replaceChildren();
+    $("#email-summary-count").textContent = "";
     $("#results").hidden = false;
     $("#how-it-works").hidden = true;
 
@@ -604,6 +609,68 @@
     $("#cancel-btn").hidden = !active;
     $("#cancel-btn").disabled = Boolean(state.cancelling);
     $("#export-btn").disabled = active;
+    renderEmailSummary();
+  }
+
+  function renderEmailSummary() {
+    const summary = (state.job && state.job.emailSummary) || [];
+    const key = JSON.stringify(summary);
+    if (key === state.emailSummaryKey) return;
+    state.emailSummaryKey = key;
+
+    const panel = $("#email-summary");
+    const body = $("#email-summary-groups");
+    if (!summary.length) {
+      panel.hidden = true;
+      body.replaceChildren();
+      $("#email-summary-count").textContent = "";
+      return;
+    }
+
+    const addresses = new Set();
+    const fragment = document.createDocumentFragment();
+    summary.forEach((group) => {
+      const groupNode = el("div", "email-summary-group");
+      groupNode.append(el("p", "email-summary-user", `@${group.username}`));
+      const list = el("ul", "email-summary-list");
+      group.emails.forEach((item) => {
+        addresses.add(item.email.toLowerCase());
+        const row = el("li", "email-summary-item");
+        row.append(el("span", "email-summary-address", item.email));
+        const sources = el("span", "email-summary-sources");
+        item.sources.forEach((source) => {
+          const label = source.source || source.site || "Source";
+          const sourceItem = el("span", "email-summary-source-item");
+          if (source.url) {
+            const link = document.createElement("a");
+            link.className = "email-summary-link";
+            link.href = source.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.append(
+              document.createTextNode(label),
+              svgIcon("i-external", "icon icon-xs")
+            );
+            sourceItem.append(link);
+          } else {
+            sourceItem.append(el("span", "email-summary-source", label));
+          }
+          sourceMeta(source).forEach((part) =>
+            sourceItem.append(el("span", "email-summary-meta", part))
+          );
+          sources.append(sourceItem);
+        });
+        row.append(sources);
+        list.append(row);
+      });
+      groupNode.append(list);
+      fragment.append(groupNode);
+    });
+
+    const count = addresses.size;
+    $("#email-summary-count").textContent = `${count} unique email${count === 1 ? "" : "s"}`;
+    panel.hidden = false;
+    body.replaceChildren(fragment);
   }
 
   function updateStats() {
@@ -671,6 +738,18 @@
       if (byStatus !== 0) return byStatus;
       return a.site.localeCompare(b.site, undefined, { sensitivity: "base" });
     });
+  }
+
+  function sourceMeta(source) {
+    const parts = [];
+    if (source.repository) parts.push(source.repository);
+    if (source.date) {
+      const isCommit = String(source.source || "")
+        .toLowerCase()
+        .includes("commit");
+      parts.push(`${isCommit ? "Committed" : "Updated"} ${source.date}`);
+    }
+    return parts;
   }
 
   function createResultRow(row) {
@@ -758,6 +837,11 @@
       } else if (row.emailSource) {
         emailRow.append(el("span", "email-source", row.emailSource));
       }
+      sourceMeta({
+        source: row.emailSource,
+        date: row.emailSourceDate,
+        repository: row.emailSourceRepository,
+      }).forEach((part) => emailRow.append(el("span", "email-source-meta", part)));
       node.append(emailRow);
     }
 
