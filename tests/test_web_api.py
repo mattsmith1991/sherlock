@@ -387,7 +387,7 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
                         "commit": {
                             "author": {
                                 "email": "alice@example.com",
-                                "date": "2026-12-03T10:00:00Z",
+                                "date": "2026-12-03T09:00:00Z",
                             }
                         },
                     },
@@ -396,7 +396,7 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
                         "commit": {
                             "author": {
                                 "email": "alice@example.com",
-                                "date": "2026-12-02T10:00:00Z",
+                                "date": "2026-12-03T18:00:00Z",
                             }
                         },
                     },
@@ -421,9 +421,10 @@ def test_public_email_lookup_falls_back_to_public_commits(monkeypatch):
         "GitHub": {
             "email": "alice@example.com",
             "source": "GitHub commits",
-            "url": "https://github.com/example/repo/commit/first",
+            "url": "https://github.com/example/repo/commit/second",
             "date": "2026-12-03",
             "repository": "example/repo",
+            "commitCount": 2,
         }
     }
     assert calls[1][0] == "https://api.github.com/search/commits"
@@ -744,11 +745,13 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
     assert github["emailSourceUrl"] == "https://github.com/alice"
     assert github["emailSourceDate"] == "2026-11-01"
     assert github["emailSourceRepository"] == ""
+    assert github["emailSourceCommitCount"] == 0
     assert reddit["email"] == ""
     assert reddit["emailSource"] == ""
     assert reddit["emailSourceUrl"] == ""
     assert reddit["emailSourceDate"] == ""
     assert reddit["emailSourceRepository"] == ""
+    assert reddit["emailSourceCommitCount"] == 0
     assert done["findEmails"] is True
     assert done["emailCount"] == 1
     assert done["emailSummary"] == [
@@ -764,6 +767,7 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
                             "url": "https://github.com/alice",
                             "date": "2026-11-01",
                             "repository": "",
+                            "commitCount": 0,
                         }
                     ],
                 }
@@ -795,6 +799,7 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
             "public_email_source_url": "https://github.com/alice",
             "public_email_source_date": "2026-11-01",
             "public_email_repository": "",
+            "public_email_source_commit_count": "0",
         }
     ]
 
@@ -833,12 +838,14 @@ def test_search_finds_public_email_when_enabled(client, monkeypatch):
         "public_email_source_url",
         "public_email_source_date",
         "public_email_repository",
+        "public_email_source_commit_count",
     ]
     assert email_sheet.cell(row=2, column=1).value == "alice"
     assert email_sheet.cell(row=2, column=2).value == "alice@example.com"
     assert email_sheet.cell(row=2, column=4).value == "GitHub profile"
     assert email_sheet.cell(row=2, column=6).value == "2026-11-01"
     assert email_sheet.cell(row=2, column=7).value in (None, "")
+    assert email_sheet.cell(row=2, column=8).value in (0, None, "")
     email_link = email_sheet.cell(row=2, column=5)
     assert email_link.value == "https://github.com/alice"
     assert email_link.hyperlink.target == "https://github.com/alice"
@@ -868,6 +875,7 @@ def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypa
                 "url": "https://github.com/example/repo/commit/first",
                 "date": "2026-12-03",
                 "repository": "example/repo",
+                "commitCount": 3,
             },
             "GitLab": {
                 "email": shared_email,
@@ -896,6 +904,7 @@ def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypa
                             "url": "https://github.com/example/repo/commit/first",
                             "date": "2026-12-03",
                             "repository": "example/repo",
+                            "commitCount": 3,
                         },
                         {
                             "site": "GitLab",
@@ -903,6 +912,7 @@ def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypa
                             "url": "https://gitlab.com/alice",
                             "date": "2026-10-01",
                             "repository": "",
+                            "commitCount": 0,
                         },
                     ],
                 }
@@ -931,10 +941,15 @@ def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypa
         "example/repo",
         "",
     ]
+    assert [row["public_email_source_commit_count"] for row in summary_rows] == [
+        "3",
+        "0",
+    ]
 
     github = next(row for row in done["results"] if row["site"] == "GitHub")
     assert github["emailSourceDate"] == "2026-12-03"
     assert github["emailSourceRepository"] == "example/repo"
+    assert github["emailSourceCommitCount"] == 3
 
     workbook = load_workbook(
         io.BytesIO(client.get(f"/api/jobs/{data['id']}/export/xlsx").content)
@@ -947,6 +962,8 @@ def test_email_summary_groups_one_address_with_multiple_sources(client, monkeypa
     ]
     assert email_sheet.cell(row=2, column=6).value == "2026-12-03"
     assert email_sheet.cell(row=2, column=7).value == "example/repo"
+    assert email_sheet.cell(row=2, column=8).value == 3
+    assert email_sheet.cell(row=3, column=8).value in (0, None, "")
     assert email_sheet.cell(row=3, column=5).hyperlink.target == "https://gitlab.com/alice"
     assert email_sheet.cell(row=3, column=6).value == "2026-10-01"
 
@@ -1270,6 +1287,7 @@ def test_export_csv(client, finished_job):
         "public_email_source_url",
         "public_email_source_date",
         "public_email_repository",
+        "public_email_source_commit_count",
     ]
     assert {row["name"] for row in rows} == set(SITES)
     github = next(row for row in rows if row["name"] == "GitHub")
@@ -1305,6 +1323,7 @@ def test_export_xlsx(client, finished_job):
         "public_email_source_url",
         "public_email_source_date",
         "public_email_repository",
+        "public_email_source_commit_count",
     ]
     names = {sheet.cell(row=index, column=2).value for index in (2, 3)}
     assert names == set(SITES)

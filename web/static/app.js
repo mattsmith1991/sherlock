@@ -742,6 +742,10 @@
 
   function sourceMeta(source) {
     const parts = [];
+    const commitCount = source.commitCount || 0;
+    if (commitCount > 0) {
+      parts.push(`${commitCount} commit${commitCount === 1 ? "" : "s"}`);
+    }
     if (source.repository) parts.push(source.repository);
     if (source.date) {
       const isCommit = String(source.source || "")
@@ -841,6 +845,7 @@
         source: row.emailSource,
         date: row.emailSourceDate,
         repository: row.emailSourceRepository,
+        commitCount: row.emailSourceCommitCount,
       }).forEach((part) => emailRow.append(el("span", "email-source-meta", part)));
       node.append(emailRow);
     }
